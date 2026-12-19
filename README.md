@@ -31,31 +31,38 @@ archive/                               Archived algorithms and earlier work
 
 ## Requirements
 
-- Python 3.10 or newer is recommended.
-- Runtime dependencies are listed in [`requirements.txt`](requirements.txt): NumPy, Polars, pandas, scikit-learn, Matplotlib, `python-dotenv`, and `psycopg2-binary`.
+- Install [uv](https://docs.astral.sh/uv/). The project uses Python 3.12 or newer.
+- Dependencies are declared in [`pyproject.toml`](pyproject.toml) and resolved in [`uv.lock`](uv.lock).
 - The experiment runner expects these prepared files in `data/`:
   - `latent_mle_params.csv`
   - `graph.csv`
   - `destination_predictor.pkl`
 
-Create an isolated environment and install dependencies:
+Sync the locked environment:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+uv sync --locked
 ```
+
+## Run the notebook
+
+[`main.ipynb`](main.ipynb) contains the complete experiment code. Open it with the project's Python environment or execute it from the repository root:
+
+```bash
+uv run --locked jupyter nbconvert --to notebook --execute --inplace --ExecutePreprocessor.timeout=-1 main.ipynb
+```
+
+The quick profile uses prepared inputs from `data/` when available. Set `PROFILE = "full"` for the full study or `REBUILD_INPUTS = True` to rebuild from the raw January 2026 FHVHV parquet. The notebook saves plots, tables, and logs under `experiments/notebook/`.
 
 ## Run the main experiments
 
 `experiment_pipeline.py` runs both the monopoly and four-platform oligopoly simulations. For a quick run:
 
 ```bash
-python src/experiment_pipeline.py --episodes 70 --steps 120
+uv run --locked python src/experiment_pipeline.py --episodes 70 --steps 120
 ```
 
-Useful options include `--taxis` for fleet size, `--theta` for price sensitivity, `--seed` for reproducibility, and `--alpha`, `--eps`, `--gamma`, and `--eta` for the RL hyperparameters. Run `python src/experiment_pipeline.py --help` for the complete list.
+Useful options include `--taxis` for fleet size, `--theta` for price sensitivity, `--seed` for reproducibility, and `--alpha`, `--eps`, `--gamma`, and `--eta` for the RL hyperparameters. Run `uv run --locked python src/experiment_pipeline.py --help` for the complete list.
 
 The runner writes generated outputs under `tests/`:
 
@@ -71,13 +78,13 @@ These are generated artifacts and may be overwritten by subsequent runs.
 The data workflow in `src/environment.py` transforms a raw FHVHV parquet file, estimates baseline fares, builds historical demand parameters, and estimates latent demand. It expects the raw file at `data/fhvhv_tripdata_2026-01.parquet` and writes `new.parquet`, `graph.csv`, `historical_mle_params.csv`, and `latent_mle_params.csv` to `data/`:
 
 ```bash
-python src/environment.py
+uv run --locked python src/environment.py
 ```
 
 After `new.parquet` has been created, `src/destination.py` trains and saves the destination predictor and its model weights:
 
 ```bash
-python src/destination.py
+uv run --locked python src/destination.py
 ```
 
 The default workflow samples up to 300,000 records, evaluates the model, and saves `data/destination_predictor.pkl`.
@@ -87,7 +94,7 @@ The default workflow samples up to 300,000 records, evaluates the model, and sav
 To run the freeze/unfreeze variants across deviators and random seeds:
 
 ```bash
-python src/run_parallel_experiments.py \
+uv run --locked python src/run_parallel_experiments.py \
   --script courthoud_freeze_unfreeze_monopoly_reset.py \
   --deviators 0 1 2 3 \
   --seeds 42 43 \
@@ -102,7 +109,7 @@ Each run receives its own output directory and `simulation.log`. Use `--help` to
 The fleet-size test uses the prepared files in `data/` and checks both scalar and per-platform fleet configurations:
 
 ```bash
-python -m pytest tests
+uv run --locked pytest tests
 ```
 
 ## Notes and assumptions

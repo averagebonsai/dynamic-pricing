@@ -23,7 +23,7 @@ sys.modules['__main__'].DestinationNNPredictor = DestinationNNPredictor
 ### Collects average surge multipliers chosen per zone across 10-episode intervals, 
 ### saves the final consolidated table to a summary CSV, and plots the total episode revenue.
 
-def run_monopoly_with_logging(args, env, default_fare_params):
+def run_monopoly_with_logging(args, env, default_fare_params, *, output_dir=TEST_DIR):
     print("\n--- Running Monopoly (IQL) with Aggregated Multiplier Logging ---")
     
     n_arms = env.n_arms
@@ -68,8 +68,8 @@ def run_monopoly_with_logging(args, env, default_fare_params):
     )
             
     # Save unified summary CSV
-    log_dir = TEST_DIR / "logs"
-    log_dir.mkdir(exist_ok=True)
+    log_dir = output_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
     csv_path = log_dir / "monopoly_multipliers_summary.csv"
     
     df_dict = {
@@ -97,7 +97,7 @@ def run_monopoly_with_logging(args, env, default_fare_params):
     plt.legend(fontsize=11)
     plt.tight_layout()
     
-    out_file = TEST_DIR / "monopoly_results.png"
+    out_file = output_dir / "monopoly_results.png"
     plt.savefig(out_file, dpi=300)
     plt.close()
     print(f"Revenue plot saved to: [monopoly_results.png](file://{out_file})")
@@ -118,12 +118,12 @@ def run_monopoly_with_logging(args, env, default_fare_params):
 ### Collects average surge multipliers per zone per platform across 10-episode intervals,
 ### outputs consolidated platform summary CSVs, and plots the platform revenue comparison.
 
-def run_oligopoly_with_logging(args, env, default_fare_params, monopoly_rewards=None):
+def run_oligopoly_with_logging(args, env, default_fare_params, monopoly_rewards=None, *, output_dir=TEST_DIR):
     print("\n--- Running Oligopoly (EXP3) with Aggregated Multiplier Logging ---")
     
     # Load monopoly rewards if not passed directly
     if monopoly_rewards is None:
-        monopoly_rewards_path = TEST_DIR / "logs" / "monopoly_rewards_history.csv"
+        monopoly_rewards_path = output_dir / "logs" / "monopoly_rewards_history.csv"
         if monopoly_rewards_path.exists():
             try:
                 monopoly_rewards = pl.read_csv(monopoly_rewards_path)["Revenue"].to_list()
@@ -196,8 +196,8 @@ def run_oligopoly_with_logging(args, env, default_fare_params, monopoly_rewards=
             print(f"[Episode {ep + 1}/{args.episodes}] Oligopoly Avg Multiplier (All Platforms): {np.mean(avg_mults):.4f} | Total Rev: ${np.sum(ep_rewards):,.2f}")
             
     # Save one summary CSV per platform
-    log_dir = TEST_DIR / "logs"
-    log_dir.mkdir(exist_ok=True)
+    log_dir = output_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
     
     print("\nOligopoly experiment finished. Platform summary CSVs saved to:")
     for k in range(n_agents):
@@ -239,10 +239,11 @@ def run_oligopoly_with_logging(args, env, default_fare_params, monopoly_rewards=
     plt.legend(fontsize=11)
     plt.tight_layout()
     
-    out_file = TEST_DIR / "oligopoly_results.png"
+    out_file = output_dir / "oligopoly_results.png"
     plt.savefig(out_file, dpi=300)
     plt.close()
     print(f"Revenue comparison plot saved to: [oligopoly_results.png](file://{out_file})")
+    return agent_rewards_history
 
 
 ### Main entry point parsing arguments, loading graph & demand data, and launching the specified simulation.
@@ -267,9 +268,12 @@ def main():
     parser.add_argument("--eta", type=float, default=0.1, help="EXP3 eta")
     
     args = parser.parse_args()
+    run_experiments(args, PROJECT_DIR / "data", TEST_DIR)
+
+
+def run_experiments(args, data_dir, output_dir):
     np.random.seed(args.seed)
     
-    data_dir = PROJECT_DIR / "data"
     print(f"Loading data from {data_dir}...")
     latent_df = pl.read_csv(data_dir / "latent_mle_params.csv")
     graph_df = pl.read_csv(data_dir / "graph.csv")
@@ -318,7 +322,7 @@ def main():
         price_per_mile=default_fare_params["price_per_mile"],
         intercept=default_fare_params["intercept"]
     )
-    monopoly_rewards = run_monopoly_with_logging(args, monopoly_env, default_fare_params)
+    monopoly_rewards = run_monopoly_with_logging(args, monopoly_env, default_fare_params, output_dir=output_dir)
 
     # Setup Oligopoly Environment and Run
     print("\nSetting up Oligopoly Environment...")
@@ -335,7 +339,10 @@ def main():
         price_per_mile=default_fare_params["price_per_mile"],
         intercept=default_fare_params["intercept"]
     )
-    run_oligopoly_with_logging(args, oligopoly_env, default_fare_params, monopoly_rewards=monopoly_rewards)
+    oligopoly_rewards = run_oligopoly_with_logging(
+        args, oligopoly_env, default_fare_params, monopoly_rewards, output_dir=output_dir
+    )
+    return monopoly_rewards, oligopoly_rewards
 
 
 if __name__ == "__main__":

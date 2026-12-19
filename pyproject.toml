@@ -1,0 +1,20 @@
+[project]
+name = "dynamic-pricing-pbl"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "matplotlib",
+    "numpy",
+    "pandas",
+    "polars",
+    "psycopg2-binary",
+    "python-dotenv",
+    "scikit-learn==1.9.0",
+]
+
+[dependency-groups]
+dev = [
+    "ipykernel",
+    "nbconvert",
+    "pytest",
+]

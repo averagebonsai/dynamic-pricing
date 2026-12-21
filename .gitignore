@@ -4,9 +4,11 @@
 *.xlsx
 *.csv
 *__pycache__
+*.egg-info/
 *.json
 *.npz
 *.pkl
 *.png
 *.jpeg
 experiments/
+results/*/

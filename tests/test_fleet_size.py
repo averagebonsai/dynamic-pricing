@@ -1,128 +1,62 @@
-import sys
-from pathlib import Path
+from types import SimpleNamespace
+
 import numpy as np
 import polars as pl
-import pickle
+import pytest
 
-# Add project src to path dynamically
-TEST_DIR = Path(__file__).resolve().parent
-PROJECT_DIR = TEST_DIR.parent
-sys.path.insert(0, str(PROJECT_DIR / "src"))
+from dynamic_pricing.market import MonopolyTaxiEnv, OligopolyTaxiEnv
 
-from destination import DestinationNNPredictor
-sys.modules['__main__'].DestinationNNPredictor = DestinationNNPredictor
-from simulations import MonopolyTaxiEnv, OligopolyTaxiEnv
 
-def test_fleet_size():
-    # Load minimal data to initialize environments
-    data_dir = PROJECT_DIR / "data"
-    latent_df = pl.read_csv(data_dir / "latent_mle_params.csv").head(10)
-    
-    with open(data_dir / "destination_predictor.pkl", "rb") as f:
-        predictor = pickle.load(f)
-        
-    do_to_pu = {}
-    for do_val in predictor.unique_do:
-        if do_val in predictor.unique_pu:
-            do_to_pu[do_val] = do_val
-        else:
-            do_to_pu[do_val] = predictor.unique_pu[0]
-            
-    graph_dict = {}
-    
-    print("Testing MonopolyTaxiEnv...")
-    
-    # 1. Single input as integer
-    env = MonopolyTaxiEnv(
-        latent_df=latent_df,
-        graph_dict=graph_dict,
-        predictor=predictor,
-        do_to_pu=do_to_pu,
-        fleet_size=5000
-    )
-    assert env.fleet_size == 5000, f"Expected 5000, got {env.fleet_size}"
-    
-    # 2. Single input as list
-    env = MonopolyTaxiEnv(
-        latent_df=latent_df,
-        graph_dict=graph_dict,
-        predictor=predictor,
-        do_to_pu=do_to_pu,
-        fleet_size=[5000]
-    )
-    assert env.fleet_size == 5000, f"Expected 5000, got {env.fleet_size}"
-    
-    # 3. Four inputs as list
-    env = MonopolyTaxiEnv(
-        latent_df=latent_df,
-        graph_dict=graph_dict,
-        predictor=predictor,
-        do_to_pu=do_to_pu,
-        fleet_size=[2900, 700, 700, 700]
-    )
-    assert env.fleet_size == 5000, f"Expected 5000, got {env.fleet_size}"
-    
-    # 4. Invalid input (e.g. length 2)
-    try:
-        MonopolyTaxiEnv(
-            latent_df=latent_df,
-            graph_dict=graph_dict,
-            predictor=predictor,
-            do_to_pu=do_to_pu,
-            fleet_size=[2500, 2500]
-        )
-        raise AssertionError("MonopolyTaxiEnv failed to raise ValueError for 2 inputs")
-    except ValueError as e:
-        assert str(e) == "the number of inputs is not equal to the number of agents.", f"Unexpected error message: {e}"
-        
-    print("MonopolyTaxiEnv tests passed!")
-    
-    print("Testing OligopolyTaxiEnv...")
-    
-    # 1. Single input as integer
-    env = OligopolyTaxiEnv(
-        latent_df=latent_df,
-        graph_dict=graph_dict,
-        predictor=predictor,
-        do_to_pu=do_to_pu,
-        fleet_size=5000
-    )
-    assert env.fleet_size == [1250, 1250, 1250, 1250], f"Expected [1250, 1250, 1250, 1250], got {env.fleet_size}"
-    
-    # 2. Single input as list
-    env = OligopolyTaxiEnv(
-        latent_df=latent_df,
-        graph_dict=graph_dict,
-        predictor=predictor,
-        do_to_pu=do_to_pu,
-        fleet_size=[5000]
-    )
-    assert env.fleet_size == [1250, 1250, 1250, 1250], f"Expected [1250, 1250, 1250, 1250], got {env.fleet_size}"
-    
-    # 3. Four inputs as list
-    env = OligopolyTaxiEnv(
-        latent_df=latent_df,
-        graph_dict=graph_dict,
-        predictor=predictor,
-        do_to_pu=do_to_pu,
-        fleet_size=[2900, 700, 700, 700]
-    )
-    assert env.fleet_size == [2900, 700, 700, 700], f"Expected [2900, 700, 700, 700], got {env.fleet_size}"
-    
-    # 4. Invalid input (e.g. length 2)
-    try:
-        OligopolyTaxiEnv(
-            latent_df=latent_df,
-            graph_dict=graph_dict,
-            predictor=predictor,
-            do_to_pu=do_to_pu,
-            fleet_size=[2500, 2500]
-        )
-        raise AssertionError("OligopolyTaxiEnv failed to raise ValueError for 2 inputs")
-    except ValueError as e:
-        assert str(e) == "the number of inputs is not equal to the number of agents.", f"Unexpected error message: {e}"
-        
-    print("OligopolyTaxiEnv tests passed!")
+@pytest.mark.parametrize(
+    ("fleet", "count", "oligopoly_fleets"),
+    [
+        (80_000, None, [40_000, 40_000]),
+        ([5000], None, [2500, 2500]),
+        (5000, 4, [1250, 1250, 1250, 1250]),
+        (5000, 3, [1667, 1667, 1666]),
+        ((40_000, 40_000), None, [40_000, 40_000]),
+        ([2900, 700, 700, 700], None, [2900, 700, 700, 700]),
+        ((100, 200, 300, 400, 500), None, [100, 200, 300, 400, 500]),
+    ],
+)
+def test_fleet_size(fleet, count, oligopoly_fleets):
+    args = _one_zone_inputs()
+    assert MonopolyTaxiEnv(**args, fleet_size=fleet).fleet_size == sum(oligopoly_fleets)
+    env = OligopolyTaxiEnv(**args, fleet_size=fleet, num_platforms=count)
+    assert env.fleet_size == oligopoly_fleets
+    assert env.num_platforms == len(oligopoly_fleets)
+    assert env.reset().shape == (env.num_platforms, 1)
 
-if __name__ == "__main__":
-    test_fleet_size()
+    states, rewards, _, _ = env.step(np.ones_like(env.taxis, dtype=float))
+    assert states.shape == rewards.shape == (env.num_platforms, 1)
+    np.testing.assert_array_equal(env.taxis.sum(axis=1), oligopoly_fleets)
+
+
+@pytest.mark.parametrize(
+    ("fleet", "count", "message"),
+    [
+        ((2500, 2500), 4, "one fleet size per platform"),
+        (5000, 1, "at least two platforms"),
+        ((0, 2500), None, "positive fleet sizes"),
+        (1, 2, "at least one taxi per platform"),
+    ],
+)
+def test_invalid_competitive_fleets(fleet, count, message):
+    with pytest.raises(ValueError, match=message):
+        OligopolyTaxiEnv(**_one_zone_inputs(), fleet_size=fleet, num_platforms=count)
+
+
+def _one_zone_inputs():
+    return {
+        "latent_df": pl.DataFrame({
+            "PULocationID": [1], "day_of_week": [0], "request_hour": [0],
+            "latent_poisson": [10.0], "historical_poisson": [10.0],
+        }),
+        "graph_dict": {},
+        "predictor": SimpleNamespace(
+            unique_pu=[1], unique_do=[1], idx_to_do={0: 1},
+            encoder=SimpleNamespace(transform=lambda zones: zones),
+            model=SimpleNamespace(predict_proba=lambda zones: np.ones((len(zones), 1))),
+        ),
+        "do_to_pu": {1: 1},
+    }

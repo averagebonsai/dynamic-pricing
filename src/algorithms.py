@@ -1,36 +1,33 @@
-"""
-rl_algorithms.py
-================
-Function-only reinforcement learning algorithms for ride-hailing experiments.
-
-This module intentionally contains only generic RL algorithms.
-It does not include data loading, graph construction, plotting, or a main script.
-
-Expected single-agent environment interface
--------------------------------------------
-state = env.reset()
-next_state, reward = env.step(action)
-
-Also supports Gym-style returns:
-next_state, reward, done, info = env.step(action)
-next_state, reward, terminated, truncated, info = env.step(action)
-
-Expected multi-agent environment interface
-------------------------------------------
-state = env.reset()
-next_state, rewards = env.step(actions)
-
-where:
-- actions has shape (n_agents,)
-- rewards has shape (n_agents,)
-
-All states are assumed to be discrete integer IDs.
-"""
+"""Tabular reinforcement learning and adversarial bandits."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
 import numpy as np
+
+SURGE_MULTIPLIERS = (1.0, 1.2, 1.5, 1.8, 2.0)
+
+
+@dataclass(frozen=True)
+class Exp3Policy:
+    """Shared settings for each platform's zone-level EXP3 learner."""
+
+    gamma: float = 0.1
+    eta: float = 0.1
+    reward_normalizer: float = 50_000.0
+
+    def __post_init__(self):
+        if not 0 <= self.gamma <= 1:
+            raise ValueError("EXP3 gamma must be between zero and one.")
+        if not np.isfinite(self.eta) or self.eta < 0:
+            raise ValueError("EXP3 eta must be finite and nonnegative.")
+        if not np.isfinite(self.reward_normalizer) or self.reward_normalizer <= 0:
+            raise ValueError("The EXP3 reward normalizer must be finite and positive.")
+
+
+DEFAULT_EXP3_POLICY = Exp3Policy()
 
 
 def unpack_step(result: Tuple[Any, ...]) -> Tuple[Any, Any, bool, Dict[str, Any]]:
@@ -283,36 +280,35 @@ def independent_q_learning(
                 select_action(q_tables[i, states[i]], eps=eps, policy=policy)
                 for i in range(n_agents)
             ], dtype=int)
-            
+
             actions_in_episode.append(actions.copy())
 
             next_states, rewards, done, _ = unpack_step(env.step(actions))
-            
+
             if np.isscalar(next_states) or (isinstance(next_states, np.ndarray) and next_states.ndim == 0):
                 next_states = np.full(n_agents, int(next_states), dtype=int)
             else:
                 next_states = np.asarray(next_states, dtype=int)
-                
+
             rewards = np.asarray(rewards, dtype=float)
 
-            for i in range(n_agents):
-                action = actions[i]
-                r = rewards[i]
-                
-                if reward_transformer is not None:
-                    scaled_r = reward_transformer(env, r, i)
-                elif hasattr(env, "taxis"):
-                    n_taxis = env.taxis[i]
-                    if n_taxis > 0:
-                        avg_fare = r / n_taxis
-                        scaled_r = np.clip(avg_fare / 100.0, 0.0, 1.0)
-                    else:
-                        scaled_r = 0.0
-                else:
-                    scaled_r = r
-                    
-                target = scaled_r + discount * np.max(q_tables[i, next_states[i]])
-                q_tables[i, states[i], action] += alpha * (target - q_tables[i, states[i], action])
+            if reward_transformer is not None:
+                scaled_rewards = np.asarray([
+                    reward_transformer(env, reward, arm) for arm, reward in enumerate(rewards)
+                ])
+            elif hasattr(env, "taxis"):
+                available = np.asarray(env.taxis)
+                average_fares = np.divide(
+                    rewards, available, out=np.zeros_like(rewards), where=available > 0,
+                )
+                scaled_rewards = np.clip(average_fares / 100.0, 0.0, 1.0)
+            else:
+                scaled_rewards = rewards
+
+            arms = np.arange(n_agents)
+            targets = scaled_rewards + discount * q_tables[arms, next_states].max(axis=1)
+            selected = (arms, states, actions)
+            q_tables[selected] += alpha * (targets - q_tables[selected])
 
             total_reward += float(np.sum(rewards))
             states = next_states
@@ -326,6 +322,7 @@ def independent_q_learning(
             callback(ep, q_tables, total_reward, np.asarray(actions_in_episode))
 
     return q_tables, np.asarray(episode_rewards)
+
 
 class Exp3Agent:
     """
@@ -343,33 +340,69 @@ class Exp3Agent:
         self._update_probs()
 
     def _update_probs(self):
-        for arm in range(self.n_arms):
-            log_w = self.log_weights[arm]
-            w = np.exp(log_w - np.max(log_w)) # stable softmax
-            sum_w = np.sum(w)
-            if sum_w > 0:
-                p_weights = w / sum_w
-            else:
-                p_weights = np.ones(self.n_actions) / self.n_actions
-
-            # EXP3 probability distribution mixture
-            self.probs[arm] = (1.0 - self.gamma) * p_weights + self.gamma / self.n_actions
+        weights = np.exp(self.log_weights - self.log_weights.max(axis=1, keepdims=True))
+        totals = weights.sum(axis=1, keepdims=True)
+        softmax = np.divide(
+            weights, totals, out=np.full_like(weights, 1 / self.n_actions), where=totals > 0,
+        )
+        self.probs = (1.0 - self.gamma) * softmax + self.gamma / self.n_actions
 
     def select_actions(self) -> np.ndarray:
-        actions = np.zeros(self.n_arms, dtype=int)
-        for arm in range(self.n_arms):
-            actions[arm] = np.random.choice(self.n_actions, p=self.probs[arm])
-        return actions
+        return _sample_actions(self.probs, np.random)
 
     def update(self, actions: np.ndarray, rewards: np.ndarray):
-        # actions and rewards have shape (n_arms,)
-        for arm in range(self.n_arms):
-            a = actions[arm]
-            p = self.probs[arm, a]
-            r = rewards[arm] # scaled reward in [0, 1]
-
-            # EXP3 update rule
-            estimated_reward = r / p
-            self.log_weights[arm, a] += self.eta * estimated_reward
-
+        arms = np.arange(self.n_arms)
+        self.log_weights[arms, actions] += self.eta * (rewards / self.probs[arms, actions])
         self._update_probs()
+
+
+def _sample_actions(probabilities, rng):
+    # Same inverse-CDF draw as calling choice once per zone, in the same RNG order.
+    cumulative = probabilities.cumsum(axis=1)
+    cumulative /= cumulative[:, -1:]
+    return (rng.random(len(probabilities))[:, None] >= cumulative).sum(axis=1)
+
+
+class ZoneExp3Adapter:
+    """Stable zone-level EXP3 agent using log weights."""
+
+    def __init__(self, n_arms: int, multipliers: np.ndarray, gamma: float, eta: float, reward_normalizer: float, rng: np.random.Generator):
+        self.n_arms = int(n_arms)
+        self.multipliers = np.asarray(multipliers)
+        self.n_actions = len(self.multipliers)
+        self.gamma = float(gamma)
+        self.eta = float(eta)
+        self.reward_normalizer = float(reward_normalizer)
+        self.rng = rng
+        self.log_weights = np.zeros((self.n_arms, self.n_actions), dtype=float)
+        self.max_abs_log_weight = 50.0
+        self.max_importance_weighted_reward = 50.0
+
+    def probabilities(self) -> np.ndarray:
+        z = self.log_weights - self.log_weights.max(axis=1, keepdims=True)
+        exp_z = np.exp(np.clip(z, -self.max_abs_log_weight, 0.0))
+        base = exp_z / np.maximum(exp_z.sum(axis=1, keepdims=True), 1e-12)
+        probs = (1.0 - self.gamma) * base + self.gamma / self.n_actions
+        probs = np.nan_to_num(probs, nan=1.0 / self.n_actions, posinf=1.0 / self.n_actions, neginf=1.0 / self.n_actions)
+        probs = np.maximum(probs, 1e-12)
+        return probs / probs.sum(axis=1, keepdims=True)
+
+    def select_actions(self) -> np.ndarray:
+        probs = self.probabilities()
+        return _sample_actions(probs / probs.sum(axis=1, keepdims=True), self.rng)
+
+    def update(self, actions: np.ndarray, rewards: np.ndarray) -> None:
+        actions = np.asarray(actions, dtype=int)
+        rewards = np.asarray(rewards, dtype=float)
+        rewards = np.nan_to_num(rewards, nan=0.0, posinf=self.reward_normalizer, neginf=0.0)
+        probs = self.probabilities()
+        scaled = np.clip(rewards / max(self.reward_normalizer, 1e-9), 0.0, 1.0)
+        arms = np.arange(self.n_arms)
+        selected = np.maximum(probs[arms, actions], 1e-12)
+        estimates = np.clip(scaled / selected, 0.0, self.max_importance_weighted_reward)
+        self.log_weights[arms, actions] += self.eta * estimates
+        self.log_weights -= self.log_weights.max(axis=1, keepdims=True)
+        self.log_weights = np.clip(self.log_weights, -self.max_abs_log_weight, 0.0)
+
+    def expected_multipliers(self) -> np.ndarray:
+        return self.probabilities() @ self.multipliers

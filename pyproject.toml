@@ -12,9 +12,22 @@ dependencies = [
     "scikit-learn==1.9.0",
 ]
 
+[project.scripts]
+pricing = "dynamic_pricing.cli:main"
+
 [dependency-groups]
 dev = [
     "ipykernel",
     "nbconvert",
     "pytest",
 ]
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["dynamic_pricing"]
+
+[tool.setuptools.package-dir]
+dynamic_pricing = "src"

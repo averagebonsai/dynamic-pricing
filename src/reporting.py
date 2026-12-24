@@ -98,7 +98,9 @@ def plot_freeze_revenue(df: pd.DataFrame, out_dir: Path, deviator: int, ma_windo
 
 
 def save_freeze_summary(df: pd.DataFrame, out_dir: Path, deviator: int, fleet_sizes: tuple[int, ...], *, reset_weights=False) -> pd.DataFrame:
-    revenue = wide(df, "profit")
+    revenue = wide(df, "gross_revenue")
+    profit = wide(df, "profit")
+    cost = wide(df, "operating_cost")
     freeze = int(df["freeze_iteration"].iloc[0])
     unfreeze = int(df["unfreeze_iteration"].iloc[0])
     rows = []
@@ -117,7 +119,12 @@ def save_freeze_summary(df: pd.DataFrame, out_dir: Path, deviator: int, fleet_si
             "before_freeze_mean_revenue": float(revenue.loc[before, firm].mean()) if before.any() else np.nan,
             "freeze_phase_mean_revenue": float(revenue.loc[freeze_phase, firm].mean()) if freeze_phase.any() else np.nan,
             "post_unfreeze_mean_revenue": float(revenue.loc[after, firm].mean()) if after.any() else np.nan,
-            "final_cumulative_revenue": float(revenue[firm].cumsum().iloc[-1]),
+            "final_cumulative_revenue": float(revenue[firm].sum()),
+            "final_cumulative_operating_cost": float(cost[firm].sum()),
+            "final_cumulative_profit": float(profit[firm].sum()),
+            "before_freeze_mean_profit_per_taxi": float(profit.loc[before, firm].mean() / fleet_size),
+            "freeze_phase_mean_profit_per_taxi": float(profit.loc[freeze_phase, firm].mean() / fleet_size),
+            "post_unfreeze_mean_profit_per_taxi": float(profit.loc[after, firm].mean() / fleet_size),
             "before_freeze_mean_rev_per_taxi": float(revenue.loc[before, firm].mean() / fleet_size) if before.any() else np.nan,
             "freeze_phase_mean_rev_per_taxi": float(revenue.loc[freeze_phase, firm].mean() / fleet_size) if freeze_phase.any() else np.nan,
             "post_unfreeze_mean_rev_per_taxi": float(revenue.loc[after, firm].mean() / fleet_size) if after.any() else np.nan,
@@ -128,9 +135,13 @@ def save_freeze_summary(df: pd.DataFrame, out_dir: Path, deviator: int, fleet_si
     return summary
 
 
-def export_monopoly_evaluation(path, monopoly, *, theta, policy, seed, training_episodes, fleet_size):
+def export_monopoly_evaluation(
+    path, monopoly, *, theta, policy, seed, training_episodes, fleet_size, operating_cost, marginal_cost_ratio,
+):
     pd.DataFrame({
         "Episode": np.arange(len(monopoly)), "Revenue": monopoly,
+        "Operating cost": operating_cost, "Profit": monopoly - operating_cost,
+        "marginal_cost_ratio": marginal_cost_ratio,
         "demand_model": DEMAND_MODEL, "theta_taxi": theta,
         "policy": "exp3", "evaluation": "fixed_expected_prices", "seed": seed,
         "training_episodes": training_episodes, "fleet_size": fleet_size,
@@ -140,14 +151,15 @@ def export_monopoly_evaluation(path, monopoly, *, theta, policy, seed, training_
 
 def export_market_comparison(
     monopoly, competition, monopoly_prices, competition_prices, zones, out_dir, *,
-    theta, policy, seed, training_episodes, fleet_size,
+    theta, policy, seed, training_episodes, fleet_size, monopoly_cost, competition_cost, marginal_cost_ratio,
 ):
     out_dir = Path(out_dir)
     logs = out_dir / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     export_monopoly_evaluation(
         logs / "monopoly_rewards_history.csv", monopoly, theta=theta, policy=policy, seed=seed,
-        training_episodes=training_episodes, fleet_size=fleet_size,
+        training_episodes=training_episodes, fleet_size=fleet_size, operating_cost=monopoly_cost,
+        marginal_cost_ratio=marginal_cost_ratio,
     )
 
     num_platforms = competition.shape[1]
@@ -156,6 +168,11 @@ def export_market_comparison(
         "episode": np.arange(1, len(monopoly) + 1),
         "monopoly": monopoly,
         "competition_total": competition.sum(axis=1),
+        "monopoly_operating_cost": monopoly_cost,
+        "monopoly_profit": monopoly - monopoly_cost,
+        "competition_operating_cost": competition_cost.sum(axis=1),
+        "competition_profit": (competition - competition_cost).sum(axis=1),
+        **{f"platform_{i + 1}_profit": profit for i, profit in enumerate((competition - competition_cost).T)},
         benchmark_name: monopoly / num_platforms,
         **{f"platform_{i + 1}": revenue for i, revenue in enumerate(competition.T)},
     }

@@ -7,7 +7,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-SURGE_MULTIPLIERS = (1.0, 1.2, 1.5, 1.8, 2.0)
+SURGE_MULTIPLIERS = (0.5, 1.0, 1.5, 2.0, 2.5)
 
 
 @dataclass(frozen=True)
@@ -391,7 +391,7 @@ class ZoneExp3Adapter:
         probs = self.probabilities()
         return _sample_actions(probs / probs.sum(axis=1, keepdims=True), self.rng)
 
-    def update(self, actions: np.ndarray, rewards: np.ndarray) -> None:
+    def update(self, actions: np.ndarray, rewards: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         actions = np.asarray(actions, dtype=int)
         rewards = np.asarray(rewards, dtype=float)
         rewards = np.nan_to_num(rewards, nan=0.0, posinf=self.reward_normalizer, neginf=0.0)
@@ -400,9 +400,11 @@ class ZoneExp3Adapter:
         arms = np.arange(self.n_arms)
         selected = np.maximum(probs[arms, actions], 1e-12)
         estimates = np.clip(scaled / selected, 0.0, self.max_importance_weighted_reward)
-        self.log_weights[arms, actions] += self.eta * estimates
+        increments = self.eta * estimates
+        self.log_weights[arms, actions] += increments
         self.log_weights -= self.log_weights.max(axis=1, keepdims=True)
         self.log_weights = np.clip(self.log_weights, -self.max_abs_log_weight, 0.0)
+        return scaled, increments
 
     def expected_multipliers(self) -> np.ndarray:
         return self.probabilities() @ self.multipliers

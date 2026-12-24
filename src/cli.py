@@ -13,11 +13,12 @@ import numpy as np
 matplotlib.use("Agg")
 
 from .algorithms import DEFAULT_EXP3_POLICY, Exp3Policy
+from .benchmark import run_one_zone_benchmark
 from .data import RAW_TRIP_FILENAME, load_inputs, prepare_demand, prepare_inputs
 from .demand import DEFAULT_TAXI_THETA
 from .destination import train_and_evaluate_workflow
 from .experiments import Scenario, Study, run_freeze_study, run_market_comparison
-from .market import resolve_fleets
+from .market import DEFAULT_MARGINAL_COST_RATIO, resolve_fleets
 
 
 def _parser():
@@ -32,6 +33,17 @@ def _parser():
     destination = commands.add_parser("train-destination", help="Train the origin–destination predictor")
     destination.add_argument("--data-dir", type=Path, default=Path("data"))
     destination.add_argument("--sample-size", type=int, default=300_000)
+
+    benchmark = commands.add_parser("benchmark", help="Solve and trace a synthetic one-zone pricing game")
+    benchmark.add_argument("--out-dir", type=Path)
+    benchmark.add_argument("--arrivals", type=float, default=100)
+    benchmark.add_argument("--base-fare", type=float, default=10)
+    benchmark.add_argument("--marginal-cost-ratio", type=float, default=DEFAULT_MARGINAL_COST_RATIO,
+                           help="Cost per completed trip as a fraction of its baseline fare")
+    benchmark.add_argument("--theta", type=float, default=DEFAULT_TAXI_THETA)
+    benchmark.add_argument("--episodes", type=int, default=100)
+    benchmark.add_argument("--steps", type=int, default=120)
+    benchmark.add_argument("--seed", type=int, default=42)
 
     comparison = commands.add_parser("compare", help="Compare monopoly and platform competition")
     _market_arguments(comparison, n_states=1)
@@ -66,6 +78,9 @@ def _market_arguments(parser, *, n_states):
     parser.add_argument("--gamma", type=float, default=DEFAULT_EXP3_POLICY.gamma)
     parser.add_argument("--eta", type=float, default=DEFAULT_EXP3_POLICY.eta)
     parser.add_argument("--reward-normalizer", type=float, default=DEFAULT_EXP3_POLICY.reward_normalizer)
+    parser.add_argument("--marginal-cost-ratio", type=float, default=DEFAULT_MARGINAL_COST_RATIO,
+                           help="Cost per completed trip as a fraction of its baseline fare")
+    parser.add_argument("--trace-zones", type=int, nargs="+", default=(), metavar="PICKUP_ZONE")
 
 
 def _freeze_arguments(parser, *, default_variant):
@@ -95,6 +110,7 @@ def _run_comparison(args):
         num_platforms=4 if len(args.taxis) == 1 else None,
         theta=args.theta, n_states=args.n_states, bin_size=args.bin_size,
         evaluation_episodes=args.evaluation_episodes, policy=_policy(args),
+        marginal_cost_ratio=args.marginal_cost_ratio, trace_zones=args.trace_zones,
     )
 
 
@@ -115,6 +131,7 @@ def _run_freeze(args, fleet, deviator, seed, out_dir):
         policy=_policy(args),
         log_every=args.log_every, ma_window=args.ma_window, dpi=args.dpi,
         monopoly_scale=args.monopoly_scale, flat_output=True,
+        marginal_cost_ratio=args.marginal_cost_ratio, trace_zones=args.trace_zones,
     )
 
 
@@ -150,7 +167,15 @@ def _run_parallel(args, fleet):
 
 def main():
     args = _parser().parse_args()
-    if args.command == "prepare-demand":
+    if args.command == "benchmark":
+        output = args.out_dir or Path("results/one_zone_benchmark") / f"mc_{args.marginal_cost_ratio:g}_of_base_fare"
+        run_one_zone_benchmark(
+            output, arrivals=args.arrivals, base_fare=args.base_fare,
+            marginal_cost_ratio=args.marginal_cost_ratio, theta=args.theta,
+            episodes=args.episodes, steps=args.steps, seed=args.seed,
+        )
+        print(f"Saved one-zone payoffs and decision logs to {output}")
+    elif args.command == "prepare-demand":
         prepare_demand(args.raw_trips or args.data_dir / RAW_TRIP_FILENAME, args.data_dir, theta=args.theta)
     elif args.command == "train-destination":
         train_and_evaluate_workflow(

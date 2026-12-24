@@ -46,6 +46,24 @@ def test_invalid_competitive_fleets(fleet, count, message):
         OligopolyTaxiEnv(**_one_zone_inputs(), fleet_size=fleet, num_platforms=count)
 
 
+@pytest.mark.parametrize("environment", [MonopolyTaxiEnv, OligopolyTaxiEnv])
+@pytest.mark.parametrize(("fare", "distance"), [(10.0, 2.0), (30.0, 2.0), (10.0, 12.0)])
+def test_trip_cost_scales_with_baseline_fare(environment, fare, distance):
+    args = _one_zone_inputs()
+    args["graph_dict"] = {1: {1: {"fare": fare, "distance": distance}}}
+    market = environment(**args, fleet_size=20, marginal_cost_ratio=0.3)
+    market.demand_matrix[0, 0, 0] = 1000
+    market.reset()
+
+    _, profit, _, info = market.step_prices(np.full((market.num_platforms, 1), 1.8))
+
+    assert info["rides_served"].sum() > 0
+    base = info["rides_served"] * fare
+    np.testing.assert_allclose(info["baseline_fare_total"], base)
+    np.testing.assert_allclose(info["operating_cost"], 0.3 * base)
+    np.testing.assert_allclose(profit, 1.5 * base)
+
+
 def _one_zone_inputs():
     return {
         "latent_df": pl.DataFrame({

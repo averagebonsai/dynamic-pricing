@@ -42,5 +42,5 @@ def test_comparison_and_freeze_use_the_same_exp3_evaluation(tmp_path, monkeypatc
     for outcome in variants:
         before = outcome.timeline[outcome.timeline["iteration"] < 2]
         for firm in range(len(fleets)):
-            revenue = before.loc[before["firm_id"] == firm, "profit"]
+            revenue = before.loc[before["firm_id"] == firm, "gross_revenue"]
             np.testing.assert_allclose(revenue, result.revenue[f"platform_{firm + 1}"])

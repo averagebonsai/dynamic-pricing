@@ -10,5 +10,6 @@
 *.pkl
 *.png
 *.jpeg
+*.pdf
 experiments/
 results/*/

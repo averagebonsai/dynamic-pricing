@@ -11,6 +11,7 @@ from .demand import DEFAULT_TAXI_THETA, ride_choice_probabilities
 from .destination import DestinationNNPredictor
 
 DEFAULT_NUM_PLATFORMS = 2
+DEFAULT_MARGINAL_COST_RATIO = 0.5
 _PREDICTION_CACHE = {}
 
 
@@ -77,6 +78,16 @@ def _trip_destinations(matched, zones, cumulative):
     return origins, np.minimum(destinations, cumulative.shape[1] - 1)
 
 
+def _route_fares(market):
+    fares = np.empty((market.n_arms, market.n_arms))
+    fallback = market.default_distance * market.price_per_mile + market.intercept
+    for i, origin in market.idx_to_pu.items():
+        for j, destination in market.idx_to_pu.items():
+            route = market.graph_dict.get(origin, {}).get(destination, {})
+            fares[i, j] = route.get("fare", fallback)
+    return fares
+
+
 class MonopolyTaxiEnv:
     """Ride-hailing market with one platform and one pooled fleet."""
 
@@ -98,7 +109,9 @@ class MonopolyTaxiEnv:
         default_distance: float = 5.0,
         price_per_mile: float = 3.0,
         intercept: float = 8.0,
-        active_multiplier: float = 1.5
+        active_multiplier: float = 1.5,
+        *,
+        marginal_cost_ratio: float = DEFAULT_MARGINAL_COST_RATIO,
     ):
         self.latent_df = latent_df
         self.graph_dict = graph_dict
@@ -123,7 +136,10 @@ class MonopolyTaxiEnv:
         self.default_distance = default_distance
         self.price_per_mile = price_per_mile
         self.intercept = intercept
-        self.active_multiplier = active_multiplier # <-- to modify to change to a few strategies, [1.0, 1.2, 1.5, 1.8, 2.0]
+        if not np.isfinite(marginal_cost_ratio) or marginal_cost_ratio < 0:
+            raise ValueError("Marginal cost as a share of baseline fare must be finite and nonnegative.")
+        self.marginal_cost_ratio = marginal_cost_ratio
+        self.active_multiplier = active_multiplier
 
         self.n_arms = len(self.predictor.unique_pu) #number of zones = 262
         self.pu_to_idx = {pu: idx for idx, pu in enumerate(self.predictor.unique_pu)}
@@ -164,17 +180,7 @@ class MonopolyTaxiEnv:
             else:
                 self.do_idx_to_pu_idx[do_idx] = 0
 
-        # Precompute the fare matrix of shape (n_arms, n_arms)
-        self.fare_matrix = np.empty((self.n_arms, self.n_arms), dtype=float)
-        for i in range(self.n_arms):
-            pu = self.idx_to_pu[i]
-            for j in range(self.n_arms):
-                dest_pu = self.idx_to_pu[j]
-                fare_info = self.graph_dict.get(pu, {}).get(dest_pu)
-                if fare_info:
-                    self.fare_matrix[i, j] = fare_info["fare"]
-                else:
-                    self.fare_matrix[i, j] = self.default_distance * self.price_per_mile + self.intercept
+        self.fare_matrix = _route_fares(self)
 
     def reset(self) -> np.ndarray:
         self.current_step = 0
@@ -202,7 +208,7 @@ class MonopolyTaxiEnv:
         if prices.shape != expected:
             raise ValueError(f"Expected price multipliers with shape {expected}.")
         states, rewards, done, info = self._step_multipliers(prices[0])
-        return states[None, :], rewards[None, :], done, info
+        return states[None, :], rewards[None, :], done, {key: value[None, :] for key, value in info.items()}
 
     def _step_multipliers(self, multipliers: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool, dict]:
         # Compute current time
@@ -225,7 +231,7 @@ class MonopolyTaxiEnv:
 
         sim_probs_cdf = _destination_cdf(self, day, hour)
 
-        rewards = np.zeros(self.n_arms)
+        baseline_fare_total = np.zeros(self.n_arms)
         next_taxis = np.zeros(self.n_arms, dtype=int)
 
         # Sample Poisson demands for all zones in one vectorized call
@@ -243,8 +249,11 @@ class MonopolyTaxiEnv:
             origins, destinations = _trip_destinations(matched, zones_with_trips, sim_probs_cdf)
 
             next_taxis += np.bincount(destinations, minlength=self.n_arms)
-            fares = self.fare_matrix[origins, destinations] * multipliers[origins]
-            rewards += np.bincount(origins, weights=fares, minlength=self.n_arms)
+            baseline_fare_total = np.bincount(
+                origins, weights=self.fare_matrix[origins, destinations], minlength=self.n_arms,
+            )
+
+        revenue = baseline_fare_total * multipliers
 
         # Reallocate unmatched (idle) taxis based on next period's normalized latent demand
         if unmatched_count > 0:
@@ -254,7 +263,10 @@ class MonopolyTaxiEnv:
         self.taxis = next_taxis
         self.current_step += 1
         done = self.current_step >= self.steps_per_episode
-        return self._get_states(), rewards, done, {}
+        operating_cost = baseline_fare_total * self.marginal_cost_ratio
+        info = {"gross_revenue": revenue, "operating_cost": operating_cost, "baseline_fare_total": baseline_fare_total,
+                "taxi_requests": demands, "rides_served": matched}
+        return self._get_states(), revenue - operating_cost, done, info
 
 
 class OligopolyTaxiEnv:
@@ -279,6 +291,7 @@ class OligopolyTaxiEnv:
         intercept: float = 8.0,
         *,
         num_platforms: int | None = None,
+        marginal_cost_ratio: float = DEFAULT_MARGINAL_COST_RATIO,
     ):
         self.latent_df = latent_df
         self.graph_dict = graph_dict
@@ -296,6 +309,9 @@ class OligopolyTaxiEnv:
         self.default_distance = default_distance
         self.price_per_mile = price_per_mile
         self.intercept = intercept
+        if not np.isfinite(marginal_cost_ratio) or marginal_cost_ratio < 0:
+            raise ValueError("Marginal cost as a share of baseline fare must be finite and nonnegative.")
+        self.marginal_cost_ratio = marginal_cost_ratio
 
         self.n_arms = len(self.predictor.unique_pu)
         self.pu_to_idx = {pu: idx for idx, pu in enumerate(self.predictor.unique_pu)}
@@ -336,17 +352,7 @@ class OligopolyTaxiEnv:
             else:
                 self.do_idx_to_pu_idx[do_idx] = 0
 
-        # Precompute the fare matrix of shape (n_arms, n_arms)
-        self.fare_matrix = np.empty((self.n_arms, self.n_arms), dtype=float)
-        for i in range(self.n_arms):
-            pu = self.idx_to_pu[i]
-            for j in range(self.n_arms):
-                dest_pu = self.idx_to_pu[j]
-                fare_info = self.graph_dict.get(pu, {}).get(dest_pu)
-                if fare_info:
-                    self.fare_matrix[i, j] = fare_info["fare"]
-                else:
-                    self.fare_matrix[i, j] = self.default_distance * self.price_per_mile + self.intercept
+        self.fare_matrix = _route_fares(self)
 
     def reset(self) -> np.ndarray:
         self.current_step = 0
@@ -387,7 +393,7 @@ class OligopolyTaxiEnv:
 
         sim_probs_cdf = _destination_cdf(self, day, hour)
 
-        rewards = np.zeros((self.num_platforms, self.n_arms))
+        baseline_fare_total = np.zeros((self.num_platforms, self.n_arms))
         next_taxis = np.zeros((self.num_platforms, self.n_arms), dtype=int)
 
         # Sample Poisson demands for all zones in one vectorized call
@@ -414,8 +420,11 @@ class OligopolyTaxiEnv:
                 origins, destinations = _trip_destinations(matched_k, zones_with_trips, sim_probs_cdf)
 
                 next_taxis[k] += np.bincount(destinations, minlength=self.n_arms)
-                fares = self.fare_matrix[origins, destinations] * agent_multipliers[k, origins]
-                rewards[k] += np.bincount(origins, weights=fares, minlength=self.n_arms)
+                baseline_fare_total[k] = np.bincount(
+                    origins, weights=self.fare_matrix[origins, destinations], minlength=self.n_arms,
+                )
+
+        revenue = baseline_fare_total * agent_multipliers
 
         # Reallocate unmatched (idle) taxis based on next period's normalized latent demand
         for k in range(self.num_platforms):
@@ -426,6 +435,9 @@ class OligopolyTaxiEnv:
         self.taxis = next_taxis
         self.current_step += 1
         done = self.current_step >= self.steps_per_episode
-        return self._get_states(), rewards, done, {}
+        operating_cost = baseline_fare_total * self.marginal_cost_ratio
+        info = {"gross_revenue": revenue, "operating_cost": operating_cost, "baseline_fare_total": baseline_fare_total,
+                "taxi_requests": demands[:-1], "rides_served": matched}
+        return self._get_states(), revenue - operating_cost, done, info
 
     step = step_prices

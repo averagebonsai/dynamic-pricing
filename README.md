@@ -21,6 +21,7 @@ src/
   demand.py                            Historical and latent demand
   destination.py                       Origin–destination prediction
   algorithms.py                        Q-learning and EXP3
+  benchmark.py                         One-zone monopoly and duopoly payoff tables
   market.py                            Hourly monopoly and oligopoly transitions
   runner.py                            Episode loops
   experiments.py                       Study profiles and freeze/unfreeze protocols
@@ -59,7 +60,7 @@ uv run --locked jupyter nbconvert --to notebook --execute --inplace --ExecutePre
 
 The notebook reuses prepared inputs from `experiments/notebook/prepared/` or `data/` if they match the current demand model and taxi price sensitivity. It rebuilds stale demand from the raw parquet and reuses the destination predictor when available. Set `REBUILD_INPUTS = True` to regenerate all inputs, including the predictor.
 
-The full profile runs by default. Set `PROFILE = "quick"` for shorter episodes and fewer training and evaluation rounds. Matched EXP3 runs with average-fare demand save plots, tables, and logs under `experiments/notebook/average_fare_logit_v1/exp3/<profile>/`. The saved full-study charts are labeled with the earlier demand model used to generate them.
+The full profile runs by default. Set `PROFILE = "quick"` for shorter episodes and fewer training and evaluation rounds. At the default cost, the public notebook saves new runs under `experiments/notebook/average_fare_logit_v1/exp3/mc_0.5_of_base_fare/<profile>/`. The saved full-study charts show the earlier demand model and zero-cost runs.
 
 ## Run an individual experiment
 
@@ -70,6 +71,20 @@ uv run --locked jupyter nbconvert --to notebook --execute --inplace --ExecutePre
 ```
 
 ## Run the main experiments
+
+### One-zone benchmark and decision logs
+
+The [one-zone benchmark](results/one_zone_benchmark.ipynb) runs only a synthetic zone. It has 100 expected potential riders per hour, a $10 baseline fare, and enough taxis to serve everyone who requests one. There are no other zones or fleet movements. The benchmark uses the same demand choice and surge menu as the NYC simulation.
+
+```bash
+uv run --locked pricing benchmark
+```
+
+The payoff CSVs report expected rides, gross revenue, cost, and profit for every allowed price combination. A Nash row has zero gain from a unilateral price change for every firm. A joint optimum maximizes their combined expected profit. Each decision CSV traces a separate EXP3 training run and reports action probabilities, the sampled price, observed demand and completed trips, gross revenue, cost, profit, and the weight update. The trace includes the completed trips’ baseline fare total and the offered margin in baseline-fare units. Compare a sampled price with other prices in the payoff table while holding the rival's price fixed.
+
+To log selected zones while running the whole NYC simulation, add `--trace-zones 161 237` to `pricing compare`, `pricing freeze`, or `pricing parallel-freeze`. The numbers are pickup-zone IDs. With tracing enabled, fixed-price phases record their posted prices and outcomes alongside the learning phases.
+
+### NYC market comparison
 
 The `pricing compare` command runs the monopoly and four-platform oligopoly simulations:
 
@@ -129,7 +144,8 @@ uv run --locked pytest tests
 
 ## Notes and assumptions
 
-- Every active experiment uses surge options `1.0`, `1.2`, `1.5`, `1.8`, and `2.0`. Each platform updates its zone-level EXP3 weights from its gross zone revenue, divided by the same reward normalizer and clipped to `[0, 1]`.
+- We assume marginal cost is **0.5× the route's baseline fare** for every completed trip. At surge multiplier `m`, fare, cost, and profit per trip are `m`, `0.5`, and `m - 0.5` in baseline-fare units. A $10 baseline fare therefore means $5 in cost at any surge. This is a simplified platform cost model and assigns zero cost to idle time and repositioning. Use `--marginal-cost-ratio 0` for a zero-cost control.
+- Every active experiment uses fare multipliers `0.5`, `1.0`, `1.5`, `2.0`, and `2.5`. EXP3 learns from zone profit, which is fare revenue minus completed-trip costs. It divides profit by the reward normalizer and clips it to `[0, 1]`. Losses therefore get the same learning signal as zero profit. Outputs report revenue, costs, and profit separately.
 - The prepared trip data covers **262 pickup zones**. EXP3 learns a price distribution per zone without using inventory bins as policy inputs.
 - Riders first choose between taxi and subway. Taxi utility is `-theta * (mean_multiplier - 1)`, where `mean_multiplier` is the arithmetic mean across firms in that zone and `theta` defaults to `0.4`. The subway has utility zero. Conditional on taking a taxi, riders choose a firm via a softmax over the firms' individual fare utilities. At equal prices, monopoly and oligopoly have the same total taxi share.
 - For historical demand, both taxi options use the completed trip's implied multiplier. The model averages the probability of choosing either taxi by pickup zone, weekday, and hour, then divides observed demand by that probability. All simulated market structures use this shared estimate of latent demand.

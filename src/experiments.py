@@ -10,9 +10,9 @@ import pandas as pd
 
 from .algorithms import DEFAULT_EXP3_POLICY
 from .demand import DEFAULT_TAXI_THETA
-from .market import MonopolyTaxiEnv, OligopolyTaxiEnv, resolve_fleets
+from .market import DEFAULT_MARGINAL_COST_RATIO, MonopolyTaxiEnv, OligopolyTaxiEnv, resolve_fleets
 from .reporting import export_market_comparison, export_monopoly_evaluation, plot_freeze_revenue, save_freeze_summary
-from .runner import make_exp3_agents, run_exp3_episode
+from .runner import DecisionLog, make_exp3_agents, run_exp3_episode
 
 
 @dataclass(frozen=True)
@@ -79,21 +79,22 @@ class FreezeResult:
     out_dir: Path
 
 
-def _market(kind, inputs, fleet, *, steps, theta, n_states, bin_size, start_day=0, start_hour=0):
+def _market(kind, inputs, fleet, *, steps, theta, n_states, bin_size, start_day=0, start_hour=0,
+            marginal_cost_ratio=DEFAULT_MARGINAL_COST_RATIO):
     latent, graph, predictor, destinations, fares = inputs
     return kind(
         latent, graph, predictor, destinations, fleet_size=fleet,
         n_states=n_states, bin_size=bin_size, theta=theta, steps_per_episode=steps,
-        start_day=start_day, start_hour=start_hour, **fares,
+        start_day=start_day, start_hour=start_hour, marginal_cost_ratio=marginal_cost_ratio, **fares,
     )
 
 
-def _train_exp3(market, policy, seed, steps, episodes, log_every=0):
+def _train_exp3(market, policy, seed, steps, episodes, log_every=0, *, trace=None):
     if steps < 1 or episodes < 1:
         raise ValueError("EXP3 training needs at least one episode and one step.")
     np.random.seed(seed)
     agents = make_exp3_agents(market, policy, seed)
-    _phase(market, agents, steps, episodes, log_every, "baseline train")
+    _phase(market, agents, steps, episodes, log_every, "baseline train", trace=trace)
     return agents
 
 
@@ -101,51 +102,59 @@ def _expected_prices(agents):
     return np.stack([agent.expected_multipliers() for agent in agents])
 
 
-def _evaluate_fixed(market, agents, prices, steps, episodes, log_every=0):
+def _evaluate_fixed(market, agents, prices, steps, episodes, log_every=0, *, trace=None):
     if episodes < 1:
         raise ValueError("The fixed-policy evaluation needs at least one episode.")
     return _phase(
-        market, agents, steps, episodes, log_every, "baseline evaluation", prices=prices, learners=(),
+        market, agents, steps, episodes, log_every, "baseline evaluation", prices=prices, learners=(), trace=trace,
     )
 
 
 def _monopoly_evaluation(
-    inputs, fleet_size, seed, policy, episodes, evaluation_episodes, market_params,
+    inputs, fleet_size, seed, policy, episodes, evaluation_episodes, market_params, *, trace_path=None, trace_zones=(),
 ):
     if evaluation_episodes < 1:
         raise ValueError("The monopoly benchmark needs at least one evaluation episode.")
     print(f"Monopoly EXP3: {episodes} training episodes, {evaluation_episodes} evaluation episodes", flush=True)
     monopoly = _market(MonopolyTaxiEnv, inputs, fleet_size, **market_params)
     steps = market_params["steps"]
-    agents = _train_exp3(monopoly, policy, seed, steps, episodes)
+    trace = DecisionLog(trace_path, monopoly, trace_zones) if trace_zones else None
+    agents = _train_exp3(monopoly, policy, seed, steps, episodes, trace=trace)
     prices = _expected_prices(agents)
-    scores = _evaluate_fixed(monopoly, agents, prices, steps, evaluation_episodes)
-    return np.array([revenue[0] for revenue, _ in scores]), prices[0], list(monopoly.idx_to_pu.values())
+    scores = _evaluate_fixed(monopoly, agents, prices, steps, evaluation_episodes, trace=trace)
+    revenue = np.array([score.revenue[0] for score in scores])
+    costs = np.array([score.operating_cost[0] for score in scores])
+    return revenue, costs, prices[0], list(monopoly.idx_to_pu.values())
 
 
 def run_monopoly_benchmark(
     inputs, *, fleet_size, episodes, steps, evaluation_episodes=None, seed=42, theta=DEFAULT_TAXI_THETA,
     policy=DEFAULT_EXP3_POLICY, n_states=1, bin_size=10, start_day=0, start_hour=0,
+    marginal_cost_ratio=DEFAULT_MARGINAL_COST_RATIO,
 ):
     """Train EXP3 and return monopoly revenue from a separate fixed-policy evaluation."""
     params = dict(
         steps=steps, theta=theta, n_states=n_states, bin_size=bin_size, start_day=start_day, start_hour=start_hour,
+        marginal_cost_ratio=marginal_cost_ratio,
     )
     evaluation_episodes = episodes if evaluation_episodes is None else evaluation_episodes
-    revenue, _, _ = _monopoly_evaluation(inputs, fleet_size, seed, policy, episodes, evaluation_episodes, params)
+    revenue, _, _, _ = _monopoly_evaluation(inputs, fleet_size, seed, policy, episodes, evaluation_episodes, params)
     return revenue
 
 
 def run_market_comparison(
     inputs, out_dir, *, episodes, steps, evaluation_episodes=None, fleet_size=5000, num_platforms=None,
     seed=42, theta=DEFAULT_TAXI_THETA, policy=DEFAULT_EXP3_POLICY, n_states=1, bin_size=10,
+    marginal_cost_ratio=DEFAULT_MARGINAL_COST_RATIO, trace_zones=(),
 ):
     out_dir = Path(out_dir)
-    params = dict(steps=steps, theta=theta, n_states=n_states, bin_size=bin_size)
+    params = dict(steps=steps, theta=theta, n_states=n_states, bin_size=bin_size,
+                  marginal_cost_ratio=marginal_cost_ratio)
     fleets = resolve_fleets(fleet_size, num_platforms)
     evaluation_episodes = episodes if evaluation_episodes is None else evaluation_episodes
-    monopoly_revenue, monopoly_prices, zones = _monopoly_evaluation(
+    monopoly_revenue, monopoly_cost, monopoly_prices, zones = _monopoly_evaluation(
         inputs, sum(fleets), seed, policy, episodes, evaluation_episodes, params,
+        trace_path=out_dir / "monopoly_decisions.csv", trace_zones=trace_zones,
     )
     print(
         f"EXP3 across {len(fleets)} platforms: {episodes} training episodes, "
@@ -153,24 +162,29 @@ def run_market_comparison(
         flush=True,
     )
     competition = _market(OligopolyTaxiEnv, inputs, fleets, **params)
-    agents = _train_exp3(competition, policy, seed, steps, episodes)
+    trace = DecisionLog(out_dir / "oligopoly_decisions.csv", competition, trace_zones) if trace_zones else None
+    agents = _train_exp3(competition, policy, seed, steps, episodes, trace=trace)
     competition_prices = _expected_prices(agents)
-    evaluated = _evaluate_fixed(competition, agents, competition_prices, steps, evaluation_episodes)
-    competition_revenue = np.stack([revenue for revenue, _ in evaluated])
+    evaluated = _evaluate_fixed(competition, agents, competition_prices, steps, evaluation_episodes, trace=trace)
+    competition_revenue = np.stack([score.revenue for score in evaluated])
+    competition_cost = np.stack([score.operating_cost for score in evaluated])
     revenue, surge = export_market_comparison(
         monopoly_revenue, competition_revenue, monopoly_prices, competition_prices, zones, out_dir,
         theta=theta, policy=policy, seed=seed, training_episodes=episodes, fleet_size=sum(fleets),
+        monopoly_cost=monopoly_cost, competition_cost=competition_cost, marginal_cost_ratio=marginal_cost_ratio,
     )
     return MarketComparison(monopoly_revenue, revenue, surge, out_dir)
 
 
-def _phase(market, agents, steps, episodes, log_every, label, *, prices=None, learners=None):
+def _phase(market, agents, steps, episodes, log_every, label, *, prices=None, learners=None, trace=None):
     rows = []
     for episode in range(episodes):
-        revenue, surge = run_exp3_episode(market, agents, steps, fixed_prices=prices, learners=learners)
-        rows.append((revenue, surge))
+        result = run_exp3_episode(
+            market, agents, steps, fixed_prices=prices, learners=learners, trace=trace, phase=label, episode=episode,
+        )
+        rows.append(result)
         if log_every and (episode == 0 or (episode + 1) % log_every == 0):
-            print(f"{label} {episode + 1}/{episodes} | revenue={revenue.round(2)} | avg_mult={surge.round(3)}")
+            print(f"{label} {episode + 1}/{episodes} | revenue={result.revenue.round(2)} | profit={result.profit.round(2)} | avg_mult={result.average_surge.round(3)}")
     return rows
 
 
@@ -178,7 +192,7 @@ def _timeline(phases, fleet, deviator):
     before, during, after = phases
     freeze_at, unfreeze_at = len(before), len(before) + len(during)
     rows = []
-    for episode, (revenue, surge) in enumerate(before + during + after):
+    for episode, result in enumerate(before + during + after):
         for firm, size in enumerate(fleet):
             in_freeze = freeze_at <= episode < unfreeze_at
             frozen = in_freeze and firm != deviator
@@ -190,10 +204,11 @@ def _timeline(phases, fleet, deviator):
                 phase = "after_unfreeze_all_learning"
             rows.append({
                 "iteration": episode, "phase": phase, "firm_id": firm,
-                "profit": revenue[firm], "avg_multiplier": surge[firm],
+                "profit": result.profit[firm], "avg_multiplier": result.average_surge[firm],
+                "gross_revenue": result.revenue[firm], "operating_cost": result.operating_cost[firm],
                 "is_deviator": int(firm == deviator), "is_frozen": int(frozen),
                 "freeze_iteration": freeze_at, "unfreeze_iteration": unfreeze_at,
-                "revenue_per_taxi": revenue[firm] / size,
+                "revenue_per_taxi": result.revenue[firm] / size, "profit_per_taxi": result.profit[firm] / size,
             })
     return pd.DataFrame(rows)
 
@@ -216,7 +231,7 @@ def run_freeze_study(
     inputs, out_dir, study, *, seed=42, theta=DEFAULT_TAXI_THETA, variants=("retain", "reset"),
     n_states=10, bin_size=10, start_day=0, start_hour=0, policy=DEFAULT_EXP3_POLICY,
     log_every=10, ma_window=10, dpi=170, monopoly_scale=None,
-    flat_output=False,
+    flat_output=False, marginal_cost_ratio=DEFAULT_MARGINAL_COST_RATIO, trace_zones=(),
 ):
     """Use one EXP3 policy for the competitive treatments and their monopoly benchmarks."""
     if flat_output and (len(study.scenarios) != 1 or len(study.scenarios[0].deviators) != 1 or len(variants) != 1):
@@ -224,13 +239,14 @@ def run_freeze_study(
     out_dir = Path(out_dir)
     params = dict(
         steps=study.steps, theta=theta, n_states=n_states, bin_size=bin_size,
-        start_day=start_day, start_hour=start_hour,
+        start_day=start_day, start_hour=start_hour, marginal_cost_ratio=marginal_cost_ratio,
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     totals = dict.fromkeys(sum(scenario.fleet) for scenario in study.scenarios)
     for total in totals:
-        revenues, _, _ = _monopoly_evaluation(
+        revenues, costs, _, _ = _monopoly_evaluation(
             inputs, total, seed, policy, study.training_episodes, study.evaluation_episodes, params,
+            trace_path=out_dir / f"monopoly_{total}_decisions_seed_{seed}.csv", trace_zones=trace_zones,
         )
         totals[total] = revenues
         filename = (
@@ -239,7 +255,8 @@ def run_freeze_study(
         )
         export_monopoly_evaluation(
             out_dir / filename, revenues, theta=theta, policy=policy, seed=seed,
-            training_episodes=study.training_episodes, fleet_size=total,
+            training_episodes=study.training_episodes, fleet_size=total, operating_cost=costs,
+            marginal_cost_ratio=marginal_cost_ratio,
         )
 
     results = []
@@ -252,20 +269,23 @@ def run_freeze_study(
         log_dir = out_dir if flat_output else out_dir / scenarios[0].name
         log_dir.mkdir(parents=True, exist_ok=True)
         training_log = nullcontext() if flat_output else (log_dir / f"training_seed_{seed}.log").open("w")
+        trace = DecisionLog(log_dir / f"baseline_decisions_seed_{seed}.csv", market, trace_zones) if trace_zones else None
         with training_log as log, (redirect_stdout(log) if log else nullcontext()):
-            agents = _train_exp3(market, policy, seed, study.steps, study.training_episodes, log_every)
+            agents = _train_exp3(market, policy, seed, study.steps, study.training_episodes, log_every, trace=trace)
         prices = _expected_prices(agents)
         phase_log_every = log_every if flat_output else 0
-        before = _evaluate_fixed(market, agents, prices, study.steps, study.evaluation_episodes, phase_log_every)
+        before = _evaluate_fixed(market, agents, prices, study.steps, study.evaluation_episodes, phase_log_every, trace=trace)
         rng_after_evaluation = np.random.get_state()
 
         for deviator in dict.fromkeys(firm for scenario in scenarios for firm in scenario.deviators):
             applicable = [scenario for scenario in scenarios if deviator in scenario.deviators]
             np.random.set_state(rng_after_evaluation)
             deviating_agents = deepcopy(agents)
+            freeze_trace = (DecisionLog(log_dir / f"freeze_decisions_{deviator}_seed_{seed}.csv", market, trace_zones)
+                            if trace_zones else None)
             during = _phase(
                 market, deviating_agents, study.steps, study.freeze_episodes, phase_log_every,
-                "freeze", prices=prices, learners=(deviator,),
+                "freeze", prices=prices, learners=(deviator,), trace=freeze_trace,
             )
             rng_after_freeze = np.random.get_state()
             for variant in variants:
@@ -284,8 +304,10 @@ def run_freeze_study(
                     folder.mkdir(parents=True, exist_ok=True)
                 longest = max(range(len(applicable)), key=lambda index: applicable[index].post_episodes)
                 response_log = nullcontext() if flat_output else (folders[longest] / "simulation.log").open("w")
+                post_trace = (DecisionLog(folders[longest] / "post_unfreeze_decisions.csv", market, trace_zones)
+                              if trace_zones else None)
                 with response_log as log, (redirect_stdout(log) if log else nullcontext()):
-                    after = _phase(market, responders, study.steps, applicable[longest].post_episodes, log_every, "post-unfreeze")
+                    after = _phase(market, responders, study.steps, applicable[longest].post_episodes, log_every, "post-unfreeze", trace=post_trace)
                 for scenario, folder in zip(applicable, folders):
                     if folder != folders[longest]:
                         (folder / "simulation.log").write_text(

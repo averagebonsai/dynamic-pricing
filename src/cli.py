@@ -15,7 +15,7 @@ matplotlib.use("Agg")
 from .algorithms import DEFAULT_EXP3_POLICY, Exp3Policy
 from .benchmark import run_one_zone_benchmark
 from .data import RAW_TRIP_FILENAME, load_inputs, prepare_demand, prepare_inputs
-from .demand import DEFAULT_TAXI_THETA
+from .demand import DEFAULT_MODE_THETA, DEFAULT_TAXI_THETA, DEMAND_MODEL
 from .destination import train_and_evaluate_workflow
 from .experiments import Scenario, Study, run_freeze_study, run_market_comparison
 from .market import DEFAULT_MARGINAL_COST_RATIO, resolve_fleets
@@ -28,7 +28,7 @@ def _parser():
     demand = commands.add_parser("prepare-demand", help="Prepare fares and demand from raw trips")
     demand.add_argument("--data-dir", type=Path, default=Path("data"))
     demand.add_argument("--raw-trips", type=Path)
-    demand.add_argument("--theta", type=float, default=DEFAULT_TAXI_THETA)
+    _demand_arguments(demand)
 
     destination = commands.add_parser("train-destination", help="Train the origin–destination predictor")
     destination.add_argument("--data-dir", type=Path, default=Path("data"))
@@ -40,7 +40,7 @@ def _parser():
     benchmark.add_argument("--base-fare", type=float, default=10)
     benchmark.add_argument("--marginal-cost-ratio", type=float, default=DEFAULT_MARGINAL_COST_RATIO,
                            help="Cost per completed trip as a fraction of its baseline fare")
-    benchmark.add_argument("--theta", type=float, default=DEFAULT_TAXI_THETA)
+    _demand_arguments(benchmark)
     benchmark.add_argument("--episodes", type=int, default=100)
     benchmark.add_argument("--steps", type=int, default=120)
     benchmark.add_argument("--seed", type=int, default=42)
@@ -67,6 +67,13 @@ def _parser():
     return parser
 
 
+def _demand_arguments(parser):
+    parser.add_argument("--theta", type=float, default=DEFAULT_TAXI_THETA,
+                        help="Price sensitivity when choosing a ride-hailing firm")
+    parser.add_argument("--theta-mode", type=float, default=DEFAULT_MODE_THETA,
+                        help="Price sensitivity when choosing between ride-hailing and subway")
+
+
 def _market_arguments(parser, *, n_states):
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--episodes", type=int, default=100)
@@ -74,7 +81,7 @@ def _market_arguments(parser, *, n_states):
     parser.add_argument("--taxis", type=int, nargs="+", default=[5000])
     parser.add_argument("--n-states", type=int, default=n_states)
     parser.add_argument("--bin-size", type=int, default=10)
-    parser.add_argument("--theta", type=float, default=DEFAULT_TAXI_THETA)
+    _demand_arguments(parser)
     parser.add_argument("--gamma", type=float, default=DEFAULT_EXP3_POLICY.gamma)
     parser.add_argument("--eta", type=float, default=DEFAULT_EXP3_POLICY.eta)
     parser.add_argument("--reward-normalizer", type=float, default=DEFAULT_EXP3_POLICY.reward_normalizer)
@@ -105,10 +112,10 @@ def _policy(args):
 
 def _run_comparison(args):
     run_market_comparison(
-        load_inputs(args.data_dir, theta=args.theta), args.out_dir,
+        load_inputs(args.data_dir, theta=args.theta, theta_mode=args.theta_mode), args.out_dir,
         episodes=args.episodes, steps=args.steps, fleet_size=args.taxis, seed=args.seed,
         num_platforms=4 if len(args.taxis) == 1 else None,
-        theta=args.theta, n_states=args.n_states, bin_size=args.bin_size,
+        theta=args.theta, theta_mode=args.theta_mode, n_states=args.n_states, bin_size=args.bin_size,
         evaluation_episodes=args.evaluation_episodes, policy=_policy(args),
         marginal_cost_ratio=args.marginal_cost_ratio, trace_zones=args.trace_zones,
     )
@@ -125,8 +132,8 @@ def _run_freeze(args, fleet, deviator, seed, out_dir):
         (Scenario("cli", fleet, (deviator,), args.post_unfreeze_episodes),),
     )
     run_freeze_study(
-        load_inputs(args.data_dir, theta=args.theta), out_dir, study,
-        seed=seed, theta=args.theta, variants=(args.variant,), n_states=args.n_states,
+        load_inputs(args.data_dir, theta=args.theta, theta_mode=args.theta_mode), out_dir, study,
+        seed=seed, theta=args.theta, theta_mode=args.theta_mode, variants=(args.variant,), n_states=args.n_states,
         bin_size=args.bin_size, start_day=args.start_day, start_hour=args.start_hour,
         policy=_policy(args),
         log_every=args.log_every, ma_window=args.ma_window, dpi=args.dpi,
@@ -168,22 +175,22 @@ def _run_parallel(args, fleet):
 def main():
     args = _parser().parse_args()
     if args.command == "benchmark":
-        output = args.out_dir or Path("results/one_zone_benchmark") / f"mc_{args.marginal_cost_ratio:g}_of_base_fare"
+        output = args.out_dir or Path("results/one_zone_benchmark") / DEMAND_MODEL / f"mc_{args.marginal_cost_ratio:g}_of_base_fare"
         run_one_zone_benchmark(
             output, arrivals=args.arrivals, base_fare=args.base_fare,
-            marginal_cost_ratio=args.marginal_cost_ratio, theta=args.theta,
+            marginal_cost_ratio=args.marginal_cost_ratio, theta=args.theta, theta_mode=args.theta_mode,
             episodes=args.episodes, steps=args.steps, seed=args.seed,
         )
         print(f"Saved one-zone payoffs and decision logs to {output}")
     elif args.command == "prepare-demand":
-        prepare_demand(args.raw_trips or args.data_dir / RAW_TRIP_FILENAME, args.data_dir, theta=args.theta)
+        prepare_demand(args.raw_trips or args.data_dir / RAW_TRIP_FILENAME, args.data_dir, theta=args.theta, theta_mode=args.theta_mode)
     elif args.command == "train-destination":
         train_and_evaluate_workflow(
             args.data_dir / "new.parquet", args.data_dir / "destination_model_weights",
             args.data_dir / "destination_predictor.pkl", sample_size=args.sample_size,
         )
     else:
-        args.data_dir = prepare_inputs(args.data_dir, args.data_dir / ".prepared", theta=args.theta)
+        args.data_dir = prepare_inputs(args.data_dir, args.data_dir / ".prepared", theta=args.theta, theta_mode=args.theta_mode)
         if args.command == "compare":
             _run_comparison(args)
             return 0

@@ -3,9 +3,11 @@ name = "dynamic-pricing-pbl"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "gymnasium>=1.4.0",
     "matplotlib",
     "numpy",
     "pandas",
+    "pettingzoo>=1.28.0",
     "polars",
     "psycopg2-binary",
     "python-dotenv",

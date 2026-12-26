@@ -22,13 +22,14 @@ src/
   destination.py                       Origin–destination prediction
   algorithms.py                        Q-learning and EXP3
   benchmark.py                         One-zone monopoly and duopoly payoff tables
+  interventions.py                     One-zone Q-learning intervention experiments
   market.py                            Hourly monopoly and oligopoly transitions
   runner.py                            Episode loops
   experiments.py                       Study profiles and freeze/unfreeze protocols
   reporting.py                         Summary tables, charts, and CSV exports
   cli.py                               The pricing command and parallel runs
 notebooks/
-  main.ipynb                           Public study with saved full-profile charts
+  main.ipynb                           Public results for the two Q-learning interventions
 results/
   *.ipynb                              Individual experiment configurations and results
 tests/
@@ -41,8 +42,8 @@ archive/                               Archived algorithms and earlier work
 ## Requirements
 
 - Install [uv](https://docs.astral.sh/uv/). The project uses Python 3.12 or newer.
-- Dependencies are declared in [`pyproject.toml`](pyproject.toml) and resolved in [`uv.lock`](uv.lock).
-- Place `fhvhv_tripdata_2026-01.parquet` in `data/` to reproduce the notebook from raw trips. Demand, fares, and the trained predictor are derived from this file.
+- Dependencies, including PettingZoo and Gymnasium, are declared in [`pyproject.toml`](pyproject.toml) and resolved in [`uv.lock`](uv.lock).
+- For the NYC simulations, place `fhvhv_tripdata_2026-01.parquet` in `data/`. Demand, fares, and the trained predictor are derived from this file. The synthetic notebooks run without trip data.
 
 Sync the locked environment:
 
@@ -52,23 +53,22 @@ uv sync --locked
 
 ## Run the notebook
 
-Open [`notebooks/main.ipynb`](notebooks/main.ipynb) to see the full study and its saved charts. The notebook imports the modules in `src/` through the installed `dynamic_pricing` package. Execute it from the repository root with:
+Open [`notebooks/main.ipynb`](notebooks/main.ipynb) for the Calvano and Courthoud results. To rerun both from the repository root, use the installed `dynamic_pricing` package.
 
 ```bash
 uv run --locked jupyter nbconvert --to notebook --execute --inplace --ExecutePreprocessor.timeout=-1 notebooks/main.ipynb
 ```
 
-The notebook reuses prepared inputs from `experiments/notebook/prepared/` or `data/` if they match the current demand model and taxi price sensitivity. It rebuilds stale demand from the raw parquet and reuses the destination predictor when available. Set `REBUILD_INPUTS = True` to regenerate all inputs, including the predictor.
+The two output sets are saved under `experiments/notebook/one_zone_q_learning/beta_2e-05/`. The earlier full NYC results are in `experiments/notebook/logsum_fare_logit/exp3/mc_0.5_of_base_fare/full/`.
 
-The full profile runs by default. Set `PROFILE = "quick"` for shorter episodes and fewer training and evaluation rounds. At the default cost, the public notebook saves new runs under `experiments/notebook/average_fare_logit_v1/exp3/mc_0.5_of_base_fare/<profile>/`. The saved full-study charts show the earlier demand model and zero-cost runs.
+## Two-agent Q-learning experiments
 
-## Run an individual experiment
+The main notebook uses a synthetic one-zone duopoly, a matched Q-learning monopoly benchmark, and an exploration decay of `2e-5`. Both experiments record learning from round 0 through round 499,999 and check for 100,000 rounds of policy stability. At round 500,000, Calvano forces a best response and follows the response for 300 rounds. Courthoud restarts one firm's exploration clock and follows retraining through the millionth round. The standalone notebooks below save the earlier `4e-6` runs.
 
-Use a titled notebook in `results/` for each new experiment. The [80,000-taxi duopoly notebook](results/courthoud_duopoly_80000_taxis.ipynb) runs the Courthoud study with two 40,000-taxi fleets. The package infers the number of platforms from an explicit fleet tuple and defaults to two when dividing a total fleet size. The public notebook supplies four fleets explicitly.
+- [Calvano-style one-turn deviation](results/calvano_one_zone_q_learning.ipynb) forces a single best response against the rival's previous price. Both firms otherwise follow their learned policies and keep learning.
+- [Courthoud-style unilateral retraining](results/courthoud_one_zone_q_learning.ipynb) restarts one firm's exploration clock and keeps the other firm's Q-table fixed. The frozen policy can still respond to previous prices.
 
-```bash
-uv run --locked jupyter nbconvert --to notebook --execute --inplace --ExecutePreprocessor.timeout=-1 results/courthoud_duopoly_80000_taxis.ipynb
-```
+The [80,000-taxi duopoly notebook](results/courthoud_duopoly_80000_taxis.ipynb) preserves the earlier NYC duopoly EXP3 experiment.
 
 ## Run the main experiments
 
@@ -85,6 +85,8 @@ The payoff CSVs report expected rides, gross revenue, cost, and profit for every
 To log selected zones while running the whole NYC simulation, add `--trace-zones 161 237` to `pricing compare`, `pricing freeze`, or `pricing parallel-freeze`. The numbers are pickup-zone IDs. With tracing enabled, fixed-price phases record their posted prices and outcomes alongside the learning phases.
 
 ### NYC market comparison
+
+The [pricing environment](src/market.py) uses PettingZoo's parallel interface. Each platform supplies a vector of zone multipliers through a Gymnasium `Box` action space. Each platform observes the inventory bins for its fleet and receives total profit as its reward. The environment also reports profit by zone so that the existing EXP3 learner can update each zone's price weights. [PettingZoo Parallel API](https://pettingzoo.farama.org/api/parallel/)
 
 The `pricing compare` command runs the monopoly and four-platform oligopoly simulations:
 
@@ -147,7 +149,8 @@ uv run --locked pytest tests
 - We assume marginal cost is **0.5× the route's baseline fare** for every completed trip. At surge multiplier `m`, fare, cost, and profit per trip are `m`, `0.5`, and `m - 0.5` in baseline-fare units. A $10 baseline fare therefore means $5 in cost at any surge. This is a simplified platform cost model and assigns zero cost to idle time and repositioning. Use `--marginal-cost-ratio 0` for a zero-cost control.
 - Every active experiment uses fare multipliers `0.5`, `1.0`, `1.5`, `2.0`, and `2.5`. EXP3 learns from zone profit, which is fare revenue minus completed-trip costs. It divides profit by the reward normalizer and clips it to `[0, 1]`. Losses therefore get the same learning signal as zero profit. Outputs report revenue, costs, and profit separately.
 - The prepared trip data covers **262 pickup zones**. EXP3 learns a price distribution per zone without using inventory bins as policy inputs.
-- Riders first choose between taxi and subway. Taxi utility is `-theta * (mean_multiplier - 1)`, where `mean_multiplier` is the arithmetic mean across firms in that zone and `theta` defaults to `0.4`. The subway has utility zero. Conditional on taking a taxi, riders choose a firm via a softmax over the firms' individual fare utilities. At equal prices, monopoly and oligopoly have the same total taxi share.
+- Riders first choose between ride-hailing and the subway. Subway utility is normalized to zero at its assumed fixed $3 fare. For multipliers `m_i`, the effective multiplier is `-log(mean(exp(-theta * m_i))) / theta` and ride-hailing utility is `-log(5) - theta_mode * (effective_multiplier - 1)`. The effective multiplier equals the common fare when all firms charge the same price. At 1×, the assumed 5-to-1 trip ratio gives ride-hailing a 1/6 share for any number of firms. At a fixed arithmetic mean, a wider spread between two fares makes ride-hailing more attractive.
+- Conditional on choosing ride-hailing, riders choose a firm via a softmax over the individual multipliers with sensitivity `theta` (default 4.0). That sensitivity also governs how much cheaper quotes affect the effective multiplier. The mode sensitivity `theta_mode` defaults to 0.6, an assumed baseline market-wide ride-hailing price elasticity of −0.5. The share target and the fixed subway fare provide no estimate of either price slope. Use `--theta` and `--theta-mode` to vary the two sensitivities. The citywide trip ratio is a calibration assumption for the modeled choice set. Some subway trips may have no realistic ride-hailing substitute, and vice versa.
 - For historical demand, both taxi options use the completed trip's implied multiplier. The model averages the probability of choosing either taxi by pickup zone, weekday, and hour, then divides observed demand by that probability. All simulated market structures use this shared estimate of latent demand.
 - The competition benchmark divides monopoly revenue by the number of platforms. The four-platform study uses one quarter and the duopoly uses one half.
 - Results are simulations for research and education; they are not production pricing recommendations.
@@ -156,7 +159,7 @@ uv run --locked pytest tests
 
 Two platforms can quote different fares to the same rider at the same time. Completed-trip records typically reveal the winning fare, leaving the alternative offer unobserved. The gap could reflect platform-specific surge, promotions, pickup times, or vehicle availability. Paired quotes would let us test the equal-price assumption. Records of requests without a completed taxi trip would help estimate the outside-option share. Identifying subway use specifically would also require observing how those riders traveled.
 
-A model with a fixed subway share has a drawback. A market-wide fare increase could shift taxi riders between firms if their relative fares change, while the model gives riders no way to switch to the subway. The average-fare model lets higher average fares increase subway use. Its trade-off is that fare dispersion has no effect on the taxi-versus-subway split when the average fare stays the same.
+A fixed subway share would prevent market-wide fare increases from sending more riders to the subway. An arithmetic average of fares would let those riders switch modes, while giving any two sets of quotes with the same mean the same mode share. The current model lets a cheaper quote attract riders from the subway even when another firm raises its fare by an equal amount. Dividing the sum of firm weights by the number of firms assumes that adding another identical quote to an equal-price market has no effect on mode share.
 
 ## License and attribution
 

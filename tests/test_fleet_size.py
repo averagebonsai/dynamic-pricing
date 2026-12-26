@@ -3,8 +3,9 @@ from types import SimpleNamespace
 import numpy as np
 import polars as pl
 import pytest
+from pettingzoo.test import parallel_api_test
 
-from dynamic_pricing.market import MonopolyTaxiEnv, OligopolyTaxiEnv
+from dynamic_pricing.market import MonopolyTaxiEnv, OligopolyTaxiEnv, PricingParallelEnv
 
 
 @pytest.mark.parametrize(
@@ -62,6 +63,25 @@ def test_trip_cost_scales_with_baseline_fare(environment, fare, distance):
     np.testing.assert_allclose(info["baseline_fare_total"], base)
     np.testing.assert_allclose(info["operating_cost"], 0.3 * base)
     np.testing.assert_allclose(profit, 1.5 * base)
+
+
+@pytest.mark.parametrize("environment", [MonopolyTaxiEnv, OligopolyTaxiEnv])
+def test_pricing_parallel_environment(environment):
+    env = PricingParallelEnv(environment(**_one_zone_inputs(), fleet_size=20, steps_per_episode=2))
+    parallel_api_test(env, num_cycles=4)
+    actions = {agent: np.array([1.8]) for agent in env.possible_agents}
+
+    env.reset(seed=42)
+    _, rewards, terminations, truncations, infos = env.step(actions)
+    assert not any(terminations.values()) and not any(truncations.values())
+    for agent in env.agents:
+        assert rewards[agent] == infos[agent]["zone_profit"].sum()
+
+    env.reset(seed=42)
+    assert env.step(actions)[1] == rewards
+    _, _, terminations, truncations, _ = env.step(actions)
+    assert not any(terminations.values()) and all(truncations.values())
+    assert env.agents == []
 
 
 def _one_zone_inputs():

@@ -53,12 +53,14 @@ def make_exp3_agents(market, policy, seed):
     ]
 
 
-def run_exp3_episode(market, agents, steps, *, fixed_prices=None, learners=None,
-                     trace=None, phase="training", episode=0):
+def run_exp3_episode(env, agents, steps, *, fixed_prices=None, learners=None,
+                     trace=None, phase="training", episode=0, seed=None):
     """Run one episode, updating active learners from profit after trip costs."""
     if steps < 1:
         raise ValueError("An episode needs at least one step.")
-    market.reset()
+    env.reset(seed=seed)
+    market = env.market
+    agent_ids = env.possible_agents
     if learners is None:
         learners = range(len(agents))
     revenue = np.zeros(len(agents))
@@ -79,11 +81,15 @@ def run_exp3_episode(market, agents, steps, *, fixed_prices=None, learners=None,
             weights_before = [agent.log_weights[selected] for agent in agents]
             taxis = getattr(market, "taxis", None)
             availability = None if taxis is None else np.atleast_2d(taxis)[:, selected].copy()
-        _, profit, done, info = market.step_prices(prices)
-        updates = {firm: agents[firm].update(action, profit[firm]) for firm, action in actions.items()}
+        _, _, terminations, truncations, info = env.step(dict(zip(agent_ids, prices)))
+        updates = {
+            firm: agents[firm].update(action, info[agent_ids[firm]]["zone_profit"])
+            for firm, action in actions.items()
+        }
         if trace is not None:
             for row_index, (zone, idx) in enumerate(trace.zones.items()):
                 for firm, agent in enumerate(agents):
+                    firm_info = info[agent_ids[firm]]
                     scaled, increments = updates.get(firm, (None, None))
                     action = int(actions[firm][idx]) if firm in actions else None
                     rows.append({
@@ -94,21 +100,23 @@ def run_exp3_episode(market, agents, steps, *, fixed_prices=None, learners=None,
                         "selection_probabilities": json.dumps(probabilities[firm][row_index].tolist()) if firm in actions else None,
                         "log_weights_before": json.dumps(weights_before[firm][row_index].tolist()),
                         "available_taxis": None if availability is None else availability[firm, row_index],
-                        "taxi_requests": info["taxi_requests"][firm, idx],
-                        "rides_served": info["rides_served"][firm, idx],
-                        "baseline_fare_total": info["baseline_fare_total"][firm, idx],
+                        "taxi_requests": firm_info["taxi_requests"][idx],
+                        "rides_served": firm_info["rides_served"][idx],
+                        "baseline_fare_total": firm_info["baseline_fare_total"][idx],
                         "marginal_cost_ratio": market.marginal_cost_ratio,
                         "offered_margin_multiple": prices[firm, idx] - market.marginal_cost_ratio,
-                        "gross_revenue": info["gross_revenue"][firm, idx],
-                        "operating_cost": info["operating_cost"][firm, idx], "profit": profit[firm, idx],
+                        "gross_revenue": firm_info["gross_revenue"][idx],
+                        "operating_cost": firm_info["operating_cost"][idx],
+                        "profit": firm_info["zone_profit"][idx],
                         "scaled_reward": None if scaled is None else scaled[idx],
                         "selected_weight_increment": None if increments is None else increments[idx],
                         "log_weights_after": json.dumps(agent.log_weights[idx].tolist()),
                     })
-        revenue += info["gross_revenue"].sum(axis=1)
-        operating_cost += info["operating_cost"].sum(axis=1)
+        for firm, agent_id in enumerate(agent_ids):
+            revenue[firm] += info[agent_id]["gross_revenue"].sum()
+            operating_cost[firm] += info[agent_id]["operating_cost"].sum()
         multiplier_sum += prices.mean(axis=1)
-        if done:
+        if all(terminations[agent] or truncations[agent] for agent in agent_ids):
             break
     if trace is not None:
         trace.append(rows)

@@ -15,6 +15,99 @@ UNFREEZE_COLOR = "purple"
 MONOPOLY_COLOR = "black"
 
 
+def summarize_one_zone_intervention(trace, intervention_turn):
+    phases = np.select(
+        [trace.turn < intervention_turn, trace.turn == intervention_turn],
+        ["Before", "Intervention turn"],
+        default="After",
+    )
+    return trace.assign(phase=phases).groupby(["arm", "firm", "phase"], sort=False)[
+        ["multiplier", "expected_profit", "epsilon"]
+    ].mean().reset_index()
+
+
+def plot_one_zone_intervention(trace, intervention_turn):
+    means = trace.groupby(["arm", "firm", "turn"], sort=False).mean(numeric_only=True)
+    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(10, 8), layout="constrained")
+    for axis, column, label in zip(
+        axes, ("multiplier", "expected_profit", "epsilon"),
+        ("Fare multiplier", "Expected profit per turn ($)", "Exploration probability"),
+    ):
+        for firm, name in enumerate(("Deviator", "Rival")):
+            for arm, style in (("intervention", "-"), ("control", "--")):
+                series = means.loc[(arm, firm), column]
+                suffix = " (control)" if arm == "control" else ""
+                axis.plot(series.index, series, style, color=PLATFORM_COLORS[firm], label=name + suffix)
+        if column != "epsilon":
+            monopoly = means.loc[("monopoly", 0), column]
+            axis.plot(monopoly.index, monopoly, color=MONOPOLY_COLOR, linestyle=":", label="Monopoly")
+        axis.axvline(intervention_turn, color="0.45", linestyle=":")
+        axis.grid(alpha=0.2)
+        axis.set_ylabel(label)
+    axes[0].legend(ncols=3, fontsize=8)
+    axes[-1].set_xlabel("Turn")
+    return fig
+
+
+def plot_calvano_learning(learning):
+    means = learning.groupby(["firms", "last_round"])[["multiplier", "expected_profit", "epsilon"]].mean()
+    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(10, 7), layout="constrained")
+    for axis, column, label in zip(
+        axes, ("multiplier", "expected_profit", "epsilon"),
+        ("Mean fare multiplier", "Mean profit per firm ($)", "Exploration probability"),
+    ):
+        for firms, market in ((1, "Monopoly"), (2, "Duopoly")):
+            series = means.loc[firms, column]
+            axis.plot(series.index, series, label=market)
+        axis.grid(alpha=0.2)
+        axis.set_ylabel(label)
+    axes[0].legend()
+    axes[-1].set_xlabel("Round at end of averaging window")
+    return fig
+
+
+def plot_courthoud_retraining(results, reset_round):
+    means = results.groupby(["arm", "firm", "last_round"])[["multiplier", "expected_profit", "epsilon"]].mean()
+    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(10, 8), layout="constrained")
+    for axis, column, label in zip(
+        axes, ("multiplier", "expected_profit", "epsilon"),
+        ("Fare multiplier", "Expected profit per round ($)", "Exploration probability"),
+    ):
+        for firm, name in enumerate(("Deviator", "Rival")):
+            baseline = means.loc[("baseline", firm), column]
+            for arm, style in (("intervention", "-"), ("control", "--")):
+                path = means.loc[(arm, firm), column]
+                series = pd.concat((baseline, path))
+                suffix = " (control)" if arm == "control" else ""
+                axis.plot(series.index, series, style, color=PLATFORM_COLORS[firm], label=name + suffix)
+        if column != "epsilon":
+            monopoly = means.loc[("monopoly", 0), column]
+            axis.plot(monopoly.index, monopoly, ":", color=MONOPOLY_COLOR, label="Monopoly")
+        axis.axvline(reset_round, color="0.45", linestyle=":")
+        axis.grid(alpha=0.2)
+        axis.set_ylabel(label)
+    axes[0].legend(ncols=3, fontsize=8)
+    axes[-1].set_xlabel("Round at end of averaging window")
+    return fig
+
+
+def export_one_zone_intervention(out_dir, trace, benchmarks, intervention_turn, *, chart_rounds=None):
+    path = Path(out_dir)
+    path.mkdir(parents=True, exist_ok=True)
+    trace.to_csv(path / "turns.csv", index=False)
+    for firms, table in benchmarks.items():
+        table.to_csv(path / f"payoffs_{firms}_firms.csv", index=False)
+    summary = summarize_one_zone_intervention(trace, intervention_turn)
+    summary.to_csv(path / "summary.csv", index=False)
+
+    chart_trace = trace if chart_rounds is None else trace[trace.turn < intervention_turn + chart_rounds]
+    figure = plot_one_zone_intervention(chart_trace, intervention_turn)
+    chart = path / "intervention.png"
+    figure.savefig(chart, dpi=150)
+    plt.close(figure)
+    return summary, chart
+
+
 def moving_average_same_length(values: np.ndarray, window: int) -> np.ndarray:
     values = np.asarray(values, dtype=float)
     if window <= 1:
@@ -136,13 +229,13 @@ def save_freeze_summary(df: pd.DataFrame, out_dir: Path, deviator: int, fleet_si
 
 
 def export_monopoly_evaluation(
-    path, monopoly, *, theta, policy, seed, training_episodes, fleet_size, operating_cost, marginal_cost_ratio,
+    path, monopoly, *, theta, theta_mode, policy, seed, training_episodes, fleet_size, operating_cost, marginal_cost_ratio,
 ):
     pd.DataFrame({
         "Episode": np.arange(len(monopoly)), "Revenue": monopoly,
         "Operating cost": operating_cost, "Profit": monopoly - operating_cost,
         "marginal_cost_ratio": marginal_cost_ratio,
-        "demand_model": DEMAND_MODEL, "theta_taxi": theta,
+        "demand_model": DEMAND_MODEL, "theta_taxi": theta, "theta_mode": theta_mode,
         "policy": "exp3", "evaluation": "fixed_expected_prices", "seed": seed,
         "training_episodes": training_episodes, "fleet_size": fleet_size,
         "gamma": policy.gamma, "eta": policy.eta, "reward_normalizer": policy.reward_normalizer,
@@ -151,13 +244,13 @@ def export_monopoly_evaluation(
 
 def export_market_comparison(
     monopoly, competition, monopoly_prices, competition_prices, zones, out_dir, *,
-    theta, policy, seed, training_episodes, fleet_size, monopoly_cost, competition_cost, marginal_cost_ratio,
+    theta, theta_mode, policy, seed, training_episodes, fleet_size, monopoly_cost, competition_cost, marginal_cost_ratio,
 ):
     out_dir = Path(out_dir)
     logs = out_dir / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     export_monopoly_evaluation(
-        logs / "monopoly_rewards_history.csv", monopoly, theta=theta, policy=policy, seed=seed,
+        logs / "monopoly_rewards_history.csv", monopoly, theta=theta, theta_mode=theta_mode, policy=policy, seed=seed,
         training_episodes=training_episodes, fleet_size=fleet_size, operating_cost=monopoly_cost,
         marginal_cost_ratio=marginal_cost_ratio,
     )

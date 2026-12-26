@@ -15,8 +15,9 @@ def test_one_zone_payoffs_and_decision_trace(tmp_path):
     nash = duopoly[duopoly["is_nash"]]
     assert len(nash) == 1
     assert monopoly.loc[monopoly["is_joint_optimum"], "firm_1_multiplier"].item() == 2.5
-    assert nash["firm_1_multiplier"].item() == nash["firm_2_multiplier"].item() == 2.5
-    assert nash["is_joint_optimum"].item()
+    assert nash["firm_1_multiplier"].item() == nash["firm_2_multiplier"].item() == 1.0
+    joint_optimum = duopoly.loc[duopoly["is_joint_optimum"]]
+    assert joint_optimum["firm_1_multiplier"].item() == joint_optimum["firm_2_multiplier"].item() == 2.5
     assert sorted(monopoly["firm_1_multiplier"].tolist()) == [0.5, 1.0, 1.5, 2.0, 2.5]
     assert (duopoly.loc[duopoly["firm_1_multiplier"] == 0.5, "firm_1_expected_profit"] == 0).all()
     np.testing.assert_allclose(

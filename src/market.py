@@ -5,9 +5,11 @@ from operator import index
 
 import numpy as np
 import polars as pl
+from gymnasium import spaces
+from pettingzoo import ParallelEnv
 
 from .algorithms import SURGE_MULTIPLIERS
-from .demand import DEFAULT_TAXI_THETA, ride_choice_probabilities
+from .demand import DEFAULT_MODE_THETA, DEFAULT_TAXI_THETA, ride_choice_probabilities
 from .destination import DestinationNNPredictor
 
 DEFAULT_NUM_PLATFORMS = 2
@@ -65,11 +67,11 @@ def _destination_cdf(market, day, hour):
 
 
 
-def _trip_destinations(matched, zones, cumulative):
+def _trip_destinations(matched, zones, cumulative, rng):
     # Search each origin's CDF using the same uniform draws in trip order.
     counts = matched[zones]
     origins = np.repeat(zones, counts)
-    draws = np.random.random(len(origins))
+    draws = rng.random(len(origins))
     destinations = np.empty(len(origins), dtype=int)
     end = 0
     for zone, count in zip(zones, counts):
@@ -86,6 +88,63 @@ def _route_fares(market):
             route = market.graph_dict.get(origin, {}).get(destination, {})
             fares[i, j] = route.get("fare", fallback)
     return fares
+
+
+class PricingParallelEnv(ParallelEnv):
+    """PettingZoo interface for simultaneous firm-level pricing."""
+
+    metadata = {"name": "ride_hailing_pricing_v0", "render_modes": []}
+    render_mode = None
+
+    def __init__(self, market):
+        self.market = market
+        self.possible_agents = [f"firm_{i}" for i in range(market.num_platforms)]
+        self.agents = []
+        self.action_spaces = {
+            agent: spaces.Box(SURGE_MULTIPLIERS[0], SURGE_MULTIPLIERS[-1], (market.n_arms,), dtype=np.float64)
+            for agent in self.possible_agents
+        }
+        self.observation_spaces = {
+            agent: spaces.MultiDiscrete(np.full(market.n_arms, market.n_states))
+            for agent in self.possible_agents
+        }
+
+    def action_space(self, agent):
+        return self.action_spaces[agent]
+
+    def observation_space(self, agent):
+        return self.observation_spaces[agent]
+
+    def reset(self, seed=None, options=None):
+        states = np.atleast_2d(self.market.reset(seed=seed))
+        self.agents = self.possible_agents.copy()
+        return dict(zip(self.agents, states)), {agent: {} for agent in self.agents}
+
+    def step(self, actions):
+        if actions.keys() != set(self.agents):
+            raise ValueError("Supply one action for every active firm.")
+        if not self.agents:
+            return {}, {}, {}, {}, {}
+
+        prices = np.stack([actions[agent] for agent in self.agents])
+        if prices.shape != (len(self.agents), self.market.n_arms) or not np.all(
+            (prices >= SURGE_MULTIPLIERS[0]) & (prices <= SURGE_MULTIPLIERS[-1])
+        ):
+            raise ValueError("Each firm must supply one price multiplier per zone within the action space.")
+
+        states, zone_profit, horizon_reached, market_info = self.market.step_prices(prices)
+        agents = self.agents
+        observations = dict(zip(agents, states))
+        rewards = dict(zip(agents, zone_profit.sum(axis=1).tolist()))
+        terminations = dict.fromkeys(agents, False)
+        truncations = dict.fromkeys(agents, horizon_reached)
+        infos = {
+            agent: {**{key: values[i] for key, values in market_info.items()}, "zone_profit": zone_profit[i]}
+            for i, agent in enumerate(agents)
+        }
+        if horizon_reached:
+            self.agents = []
+        return observations, rewards, terminations, truncations, infos
 
 
 class MonopolyTaxiEnv:
@@ -112,6 +171,7 @@ class MonopolyTaxiEnv:
         active_multiplier: float = 1.5,
         *,
         marginal_cost_ratio: float = DEFAULT_MARGINAL_COST_RATIO,
+        theta_mode: float = DEFAULT_MODE_THETA,
     ):
         self.latent_df = latent_df
         self.graph_dict = graph_dict
@@ -130,6 +190,8 @@ class MonopolyTaxiEnv:
         self.n_states = n_states
         self.bin_size = bin_size
         self.theta = theta
+        self.theta_mode = theta_mode
+        self.rng = np.random.RandomState()
         self.steps_per_episode = steps_per_episode
         self.start_day = start_day
         self.start_hour = start_hour
@@ -182,14 +244,16 @@ class MonopolyTaxiEnv:
 
         self.fare_matrix = _route_fares(self)
 
-    def reset(self) -> np.ndarray:
+    def reset(self, *, seed=None) -> np.ndarray:
+        if seed is not None:
+            self.rng.seed(seed)
         self.current_step = 0
 
         # Distribute taxis uniformly across all zones
         probs = np.ones(self.n_arms) / self.n_arms
 
         # Draw initial taxi counts
-        self.taxis = np.random.multinomial(self.fleet_size, probs) #distributes
+        self.taxis = self.rng.multinomial(self.fleet_size, probs) #distributes
         return self._get_states()
 
     def _get_states(self) -> np.ndarray:
@@ -236,9 +300,9 @@ class MonopolyTaxiEnv:
 
         # Sample Poisson demands for all zones in one vectorized call
         lambda_latents = self.demand_matrix[:, day, hour]
-        taxi_probability = ride_choice_probabilities(multipliers[None, :], self.theta)[0]
+        taxi_probability = ride_choice_probabilities(multipliers[None, :], self.theta, theta_mode=self.theta_mode)[0]
         # Poisson thinning directly samples arrivals who choose the taxi.
-        demands = np.random.poisson(lambda_latents * taxi_probability)
+        demands = self.rng.poisson(lambda_latents * taxi_probability)
 
         matched = np.minimum(demands, self.taxis)
         unmatched = self.taxis - matched
@@ -246,7 +310,7 @@ class MonopolyTaxiEnv:
 
         zones_with_trips = np.where(matched > 0)[0]
         if len(zones_with_trips) > 0:
-            origins, destinations = _trip_destinations(matched, zones_with_trips, sim_probs_cdf)
+            origins, destinations = _trip_destinations(matched, zones_with_trips, sim_probs_cdf, self.rng)
 
             next_taxis += np.bincount(destinations, minlength=self.n_arms)
             baseline_fare_total = np.bincount(
@@ -257,7 +321,7 @@ class MonopolyTaxiEnv:
 
         # Reallocate unmatched (idle) taxis based on next period's normalized latent demand
         if unmatched_count > 0:
-            relo_destinations = np.random.choice(self.n_arms, size=unmatched_count, p=relo_probs)
+            relo_destinations = self.rng.choice(self.n_arms, size=unmatched_count, p=relo_probs)
             next_taxis += np.bincount(relo_destinations, minlength=self.n_arms)
 
         self.taxis = next_taxis
@@ -292,6 +356,7 @@ class OligopolyTaxiEnv:
         *,
         num_platforms: int | None = None,
         marginal_cost_ratio: float = DEFAULT_MARGINAL_COST_RATIO,
+        theta_mode: float = DEFAULT_MODE_THETA,
     ):
         self.latent_df = latent_df
         self.graph_dict = graph_dict
@@ -303,6 +368,8 @@ class OligopolyTaxiEnv:
         self.n_states = n_states
         self.bin_size = bin_size
         self.theta = theta
+        self.theta_mode = theta_mode
+        self.rng = np.random.RandomState()
         self.steps_per_episode = steps_per_episode
         self.start_day = start_day
         self.start_hour = start_hour
@@ -354,14 +421,16 @@ class OligopolyTaxiEnv:
 
         self.fare_matrix = _route_fares(self)
 
-    def reset(self) -> np.ndarray:
+    def reset(self, *, seed=None) -> np.ndarray:
+        if seed is not None:
+            self.rng.seed(seed)
         self.current_step = 0
 
         # Distribute taxis uniformly across all zones
         probs = np.ones(self.n_arms) / self.n_arms
 
         for k in range(self.num_platforms):
-            self.taxis[k] = np.random.multinomial(self.fleet_size[k], probs)
+            self.taxis[k] = self.rng.multinomial(self.fleet_size[k], probs)
 
         return self._get_states()
 
@@ -398,14 +467,14 @@ class OligopolyTaxiEnv:
 
         # Sample Poisson demands for all zones in one vectorized call
         lambda_latents = self.demand_matrix[:, day, hour]
-        D_latents = np.random.poisson(lambda_latents)
+        D_latents = self.rng.poisson(lambda_latents)
 
         # The final row represents subway trips and does not consume taxi supply.
-        probs = ride_choice_probabilities(agent_multipliers, self.theta)
+        probs = ride_choice_probabilities(agent_multipliers, self.theta, theta_mode=self.theta_mode)
         active_zones = np.flatnonzero(D_latents > 0)
         demands = np.zeros_like(probs, dtype=int)
         for idx in active_zones:
-            demands[:, idx] = np.random.multinomial(D_latents[idx], probs[:, idx])
+            demands[:, idx] = self.rng.multinomial(D_latents[idx], probs[:, idx])
 
         # Vectorized matching
         matched = np.minimum(demands[:-1], self.taxis)
@@ -417,7 +486,7 @@ class OligopolyTaxiEnv:
             matched_k = matched[k]
             zones_with_trips = np.where(matched_k > 0)[0]
             if len(zones_with_trips) > 0:
-                origins, destinations = _trip_destinations(matched_k, zones_with_trips, sim_probs_cdf)
+                origins, destinations = _trip_destinations(matched_k, zones_with_trips, sim_probs_cdf, self.rng)
 
                 next_taxis[k] += np.bincount(destinations, minlength=self.n_arms)
                 baseline_fare_total[k] = np.bincount(
@@ -429,7 +498,7 @@ class OligopolyTaxiEnv:
         # Reallocate unmatched (idle) taxis based on next period's normalized latent demand
         for k in range(self.num_platforms):
             if unmatched_counts[k] > 0:
-                relo_destinations = np.random.choice(self.n_arms, size=unmatched_counts[k], p=relo_probs)
+                relo_destinations = self.rng.choice(self.n_arms, size=unmatched_counts[k], p=relo_probs)
                 next_taxis[k] += np.bincount(relo_destinations, minlength=self.n_arms)
 
         self.taxis = next_taxis

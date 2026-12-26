@@ -8,7 +8,7 @@ import polars as pl
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import root_mean_squared_error
 
-from .demand import DEFAULT_TAXI_THETA, DEMAND_MODEL, latent_demand, taxi_demand_historical, validate_theta
+from .demand import DEFAULT_MODE_THETA, DEFAULT_TAXI_THETA, DEMAND_MODEL, latent_demand, taxi_demand_historical, validate_theta
 from .destination import load_predictor, train_and_evaluate_workflow
 
 RAW_TRIP_FILENAME = "fhvhv_tripdata_2026-01.parquet"
@@ -109,7 +109,7 @@ def regression(df, xcol = "baseline_distance", ycol = "baseline_fare"):
     return intercept, price_per_mile
 
 
-def prepare_demand(raw_trips, output_dir, *, theta=DEFAULT_TAXI_THETA):
+def prepare_demand(raw_trips, output_dir, *, theta=DEFAULT_TAXI_THETA, theta_mode=DEFAULT_MODE_THETA):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     processed = output_dir / "new.parquet"
@@ -118,19 +118,19 @@ def prepare_demand(raw_trips, output_dir, *, theta=DEFAULT_TAXI_THETA):
     taxi_demand_historical(processed, output_dir)
     latent_demand(
         processed, output_dir / "graph.csv", output_dir / "historical_mle_params.csv",
-        intercept, output_dir, theta=theta,
+        intercept, output_dir, theta=theta, theta_mode=theta_mode,
     )
     return processed
 
 
 def rebuild_inputs(
-    raw_trips, output_dir, *, theta=DEFAULT_TAXI_THETA, destination_sample_size=300_000, predictor_dir=None,
+    raw_trips, output_dir, *, theta=DEFAULT_TAXI_THETA, theta_mode=DEFAULT_MODE_THETA, destination_sample_size=300_000, predictor_dir=None,
 ):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="prepare-", dir=output_dir.parent) as folder:
         staging = Path(folder)
-        processed = prepare_demand(raw_trips, staging, theta=theta)
+        processed = prepare_demand(raw_trips, staging, theta=theta, theta_mode=theta_mode)
         if predictor_dir is None:
             train_and_evaluate_workflow(
                 processed, staging / "destination_model_weights",
@@ -145,17 +145,22 @@ def rebuild_inputs(
             artifact.replace(output_dir / artifact.name)
 
 
-def _matches_demand_model(latent, theta):
-    if latent.is_empty() or not {"demand_model", "theta_taxi"}.issubset(latent.columns):
+def _matches_demand_model(latent, theta, theta_mode):
+    if latent.is_empty() or not {"demand_model", "theta_taxi", "theta_mode"}.issubset(latent.columns):
         return False
     return latent.select(
-        ((pl.col("demand_model") == DEMAND_MODEL) & (pl.col("theta_taxi") == theta)).fill_null(False).all()
+        (
+            (pl.col("demand_model") == DEMAND_MODEL)
+            & (pl.col("theta_taxi") == theta)
+            & (pl.col("theta_mode") == theta_mode)
+        ).fill_null(False).all()
     ).item()
 
 
-def prepare_inputs(data_dir, cache_dir, *, raw_trips=None, rebuild=False, theta=DEFAULT_TAXI_THETA):
+def prepare_inputs(data_dir, cache_dir, *, raw_trips=None, rebuild=False, theta=DEFAULT_TAXI_THETA, theta_mode=DEFAULT_MODE_THETA):
     """Return the directory with prepared inputs for the requested logit."""
     validate_theta(theta)
+    validate_theta(theta_mode, label="Mode price sensitivity")
     data_dir, cache_dir = Path(data_dir), Path(cache_dir)
     default_raw = data_dir / RAW_TRIP_FILENAME
     raw_trips = Path(raw_trips) if raw_trips is not None else default_raw
@@ -165,7 +170,7 @@ def prepare_inputs(data_dir, cache_dir, *, raw_trips=None, rebuild=False, theta=
         for candidate in candidates:
             if all((candidate / name).is_file() for name in PREPARED_FILES):
                 latent = pl.read_csv(candidate / "latent_mle_params.csv", n_rows=1)
-                if _matches_demand_model(latent, theta):
+                if _matches_demand_model(latent, theta, theta_mode):
                     return candidate
 
     if not raw_trips.is_file():
@@ -173,21 +178,21 @@ def prepare_inputs(data_dir, cache_dir, *, raw_trips=None, rebuild=False, theta=
     predictor_dir = None
     if not rebuild and from_default_source:
         predictor_dir = next((path for path in candidates if (path / "destination_predictor.pkl").is_file()), None)
-    rebuild_inputs(raw_trips, cache_dir, theta=theta, predictor_dir=predictor_dir)
+    rebuild_inputs(raw_trips, cache_dir, theta=theta, theta_mode=theta_mode, predictor_dir=predictor_dir)
     return cache_dir
 
 
-def resolve_inputs(data_dir, cache_dir, *, raw_trips=None, rebuild=False, theta=DEFAULT_TAXI_THETA):
+def resolve_inputs(data_dir, cache_dir, *, raw_trips=None, rebuild=False, theta=DEFAULT_TAXI_THETA, theta_mode=DEFAULT_MODE_THETA):
     """Load logit inputs, rebuilding stale demand while reusing the destination model when possible."""
-    path = prepare_inputs(data_dir, cache_dir, raw_trips=raw_trips, rebuild=rebuild, theta=theta)
-    return load_inputs(path, theta=theta)
+    path = prepare_inputs(data_dir, cache_dir, raw_trips=raw_trips, rebuild=rebuild, theta=theta, theta_mode=theta_mode)
+    return load_inputs(path, theta=theta, theta_mode=theta_mode)
 
 
-def load_inputs(data_dir: Path, *, theta=DEFAULT_TAXI_THETA):
+def load_inputs(data_dir: Path, *, theta=DEFAULT_TAXI_THETA, theta_mode=DEFAULT_MODE_THETA):
     data_dir = Path(data_dir)
     latent_df = pl.read_csv(data_dir / "latent_mle_params.csv")
-    if not _matches_demand_model(latent_df, theta):
-        raise ValueError(f"Latent demand in {data_dir} doesn't match the logit with theta={theta}. Rebuild the inputs.")
+    if not _matches_demand_model(latent_df, theta, theta_mode):
+        raise ValueError(f"Latent demand in {data_dir} doesn't match the logit with theta={theta} and theta_mode={theta_mode}. Rebuild the inputs.")
     graph_df = pl.read_csv(data_dir / "graph.csv")
     predictor = load_predictor(data_dir / "destination_predictor.pkl")
 

@@ -53,8 +53,8 @@ class OneZoneMarket:
         return np.zeros((self.num_platforms, 1), dtype=int)
 
 
-def _payoffs(market):
-    profiles = list(product(SURGE_MULTIPLIERS, repeat=market.num_platforms))
+def _payoffs(market, multipliers=SURGE_MULTIPLIERS):
+    profiles = list(product(multipliers, repeat=market.num_platforms))
     prices = np.asarray(profiles)
     rides = market.expected_rides(prices.T).T
     profits = (prices * market.base_fare - market.trip_cost) * rides
@@ -70,7 +70,7 @@ def _payoffs(market):
         data[f"firm_{number}_expected_cost"] = market.trip_cost * rides[:, firm]
         data[f"firm_{number}_expected_profit"] = profits[:, firm]
         data[f"firm_{number}_best_response_gain"] = [
-            max(by_profile[p[:firm] + (action,) + p[firm + 1:]][firm] for action in SURGE_MULTIPLIERS)
+            max(by_profile[p[:firm] + (action,) + p[firm + 1:]][firm] for action in multipliers)
             - payoff[firm]
             for p, payoff in zip(profiles, profits)
         ]

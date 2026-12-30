@@ -6,6 +6,7 @@ from typing import Optional
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.ticker import MaxNLocator, PercentFormatter, StrMethodFormatter
 
 from .demand import DEMAND_MODEL
 
@@ -26,7 +27,7 @@ def summarize_one_zone_intervention(trace, intervention_turn):
     ].mean().reset_index()
 
 
-def plot_one_zone_intervention(trace, intervention_turn):
+def plot_one_zone_intervention(trace, intervention_turn, *, average_rounds=1):
     means = trace.groupby(["arm", "firm", "turn"], sort=False).mean(numeric_only=True)
     fig, axes = plt.subplots(3, 1, sharex=True, figsize=(10, 8), layout="constrained")
     for axis, column, label in zip(
@@ -37,15 +38,47 @@ def plot_one_zone_intervention(trace, intervention_turn):
             for arm, style in (("intervention", "-"), ("control", "--")):
                 series = means.loc[(arm, firm), column]
                 suffix = " (control)" if arm == "control" else ""
-                axis.plot(series.index, series, style, color=PLATFORM_COLORS[firm], label=name + suffix)
+                smoothed = series.rolling(average_rounds, min_periods=1).mean()
+                axis.plot(series.index, smoothed, style, color=PLATFORM_COLORS[firm], label=name + suffix)
         if column != "epsilon":
             monopoly = means.loc[("monopoly", 0), column]
-            axis.plot(monopoly.index, monopoly, color=MONOPOLY_COLOR, linestyle=":", label="Monopoly")
+            smoothed = monopoly.rolling(average_rounds, min_periods=1).mean()
+            axis.plot(monopoly.index, smoothed, color=MONOPOLY_COLOR, linestyle=":", label="Monopoly")
         axis.axvline(intervention_turn, color="0.45", linestyle=":")
         axis.grid(alpha=0.2)
         axis.set_ylabel(label)
     axes[0].legend(ncols=3, fontsize=8)
+    if average_rounds > 1:
+        axes[0].set_title(f"{average_rounds}-round trailing averages")
     axes[-1].set_xlabel("Turn")
+    return fig
+
+
+def plot_calvano_deviation(trace, intervention_turn, rounds=20):
+    closeup = trace.loc[
+        trace.arm.isin(["intervention", "control"])
+        & trace.turn.between(intervention_turn, intervention_turn + rounds - 1)
+    ]
+    means = closeup.groupby(["firm", "arm", "turn"])[["multiplier", "expected_profit"]].mean()
+    fig, axes = plt.subplots(2, 2, sharex=True, sharey="row", figsize=(10, 5.8), layout="constrained")
+    for j, (firm, role) in enumerate(((0, "Deviator"), (1, "Rival"))):
+        axes[0, j].set_title(role)
+        for i, metric in enumerate(("multiplier", "expected_profit")):
+            axis = axes[i, j]
+            for arm, label, color, style in (
+                ("intervention", "Forced deviation", "#0072B2", "-"),
+                ("control", "Matched no-shock control", "#555555", "--"),
+            ):
+                series = means.loc[(firm, arm), metric]
+                axis.plot(series.index - intervention_turn, series, style, color=color, label=label)
+            axis.axvline(0, color="0.75", linewidth=1, zorder=0)
+            axis.grid(axis="y", alpha=0.2)
+    axes[0, 0].set_ylabel("Mean fare multiplier")
+    axes[1, 0].set_ylabel("Mean expected profit ($)")
+    axes[1, 0].xaxis.set_major_locator(MaxNLocator(integer=True))
+    fig.supxlabel("Rounds since the forced move")
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside upper center", ncols=2, frameon=False)
     return fig
 
 
@@ -64,6 +97,124 @@ def plot_calvano_learning(learning):
     axes[0].legend()
     axes[-1].set_xlabel("Round at end of averaging window")
     return fig
+
+
+def _plot_calvano_firm_means(axis, means, metric, *, round_offset=0):
+    for firm, role in enumerate(("Deviator", "Non-deviator")):
+        series = means.loc[firm, metric]
+        axis.plot(series.index - round_offset, series, color=PLATFORM_COLORS[firm], label=role)
+
+
+def _calvano_benchmarks(benchmarks):
+    nash = benchmarks[2].loc[benchmarks[2].is_nash].iloc[0]
+    monopoly = benchmarks[1].loc[benchmarks[1].is_joint_optimum].iloc[0]
+    return {
+        "multiplier": (nash.firm_1_multiplier, monopoly.firm_1_multiplier),
+        "expected_profit": (nash.firm_1_expected_profit, monopoly.firm_1_expected_profit / 2),
+    }
+
+
+def _plot_calvano_benchmarks(axis, values):
+    nash, monopoly = values
+    axis.axhline(nash, color="#595959", linestyle=":", label="One-shot Nash")
+    axis.axhline(monopoly, color="#8E6C00", linestyle=":", label="Monopoly benchmark")
+
+
+def plot_calvano_agent_response(windows, benchmarks, intervention_turn):
+    """Show the two agents' paths on the same timeline as the retraining figure."""
+    metrics = ["multiplier", "expected_profit", "epsilon"]
+    observed = windows.loc[windows.arm.isin(["baseline", "intervention"])]
+    means = observed.groupby(["firm", "last_round"])[metrics].mean()
+    levels = _calvano_benchmarks(benchmarks)
+
+    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(10, 8), layout="constrained")
+    for axis, metric, label in (
+        (axes[0], "multiplier", "Mean fare multiplier"),
+        (axes[1], "expected_profit", "Mean profit per firm ($)"),
+    ):
+        _plot_calvano_firm_means(axis, means, metric)
+        _plot_calvano_benchmarks(axis, levels[metric])
+        axis.set_ylabel(label)
+
+    exploration = observed.loc[observed.firm == 0].groupby("first_round").start_epsilon.mean()
+    axes[2].plot(exploration.index, exploration, color=PLATFORM_COLORS[0], label="Both agents")
+    axes[2].set(ylabel="Exploration probability", xlabel="Round", ylim=(0, 1))
+    axes[2].yaxis.set_major_formatter(PercentFormatter(xmax=1))
+    for axis in axes:
+        axis.axvline(intervention_turn, color="0.45", linestyle=":")
+        axis.grid(alpha=0.2)
+    axes[0].legend(ncols=4, fontsize=8)
+    axes[2].legend(fontsize=8)
+    axes[2].set_xlim(0, observed.last_round.max())
+    axes[2].xaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+    return fig
+
+
+def plot_calvano_closeup(details, intervention_turn):
+    observed = details.loc[details.arm.isin(["baseline", "intervention"])]
+    means = observed.groupby(["firm", "turn"])[["multiplier", "expected_profit"]].mean()
+    fig, axes = plt.subplots(2, 1, sharex=True, figsize=(10, 6), layout="constrained")
+    for axis, metric, label in zip(
+        axes, ("multiplier", "expected_profit"), ("Mean fare multiplier", "Mean profit per firm ($)"),
+    ):
+        _plot_calvano_firm_means(axis, means, metric, round_offset=intervention_turn)
+        axis.axvline(0, color="0.45", linestyle=":")
+        axis.grid(alpha=0.2)
+        axis.set_ylabel(label)
+    axes[0].legend(ncols=2, fontsize=8)
+    axes[1].set_xlabel("Rounds relative to the forced deviation")
+    return fig
+
+
+def plot_calvano_discount_grids(runs, benchmarks, intervention_turn):
+    """Compare four discount factors on shared axes for each metric."""
+    if len(runs) != 4:
+        raise ValueError("The 2×2 comparison requires four discount factors.")
+
+    metrics = ["multiplier", "expected_profit"]
+    intervention_path = ["baseline", "intervention"]
+    long_run = {}
+    closeup = {}
+    for discount, (windows, details) in runs.items():
+        long_run[discount] = (
+            windows.loc[windows.arm.isin(intervention_path)].groupby(["firm", "last_round"])[metrics].mean()
+        )
+        closeup[discount] = (
+            details.loc[details.arm.isin(intervention_path)].groupby(["firm", "turn"])[metrics].mean()
+        )
+
+    levels = _calvano_benchmarks(benchmarks)
+    prices = benchmarks[2].firm_1_multiplier
+    price_padding = (prices.max() - prices.min()) * 0.06
+    charts = {}
+    for name, title, series, metric, ylabel, offset in (
+        ("long_run_fares", "Long-run mean fares", long_run, "multiplier", "Fare multiplier", 0),
+        ("long_run_profits", "Long-run mean profit per firm", long_run, "expected_profit", "Profit per firm ($)", 0),
+        ("fare_closeup", "Mean fares around the forced move", closeup, "multiplier", "Fare multiplier", intervention_turn),
+    ):
+        figure, axes = plt.subplots(2, 2, sharex=True, sharey=True, figsize=(9, 5), layout="constrained")
+        for axis, (discount, means) in zip(axes.flat, sorted(series.items())):
+            _plot_calvano_firm_means(axis, means, metric, round_offset=offset)
+            _plot_calvano_benchmarks(axis, levels[metric])
+            axis.axvline(intervention_turn - offset, color="0.45", linestyle="--", linewidth=1)
+            axis.set_title(f"Discount factor {discount:g}", fontsize=10)
+            axis.grid(axis="y", alpha=0.2)
+        first_axis = axes[0, 0]
+        first_round = min(means.index.get_level_values(1).min() for means in series.values())
+        last_round = max(means.index.get_level_values(1).max() for means in series.values())
+        first_axis.set_xlim(first_round - offset if offset else 0, last_round - offset)
+        if metric == "multiplier":
+            first_axis.set_ylim(prices.min() - price_padding, prices.max() + price_padding)
+        first_axis.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
+        first_axis.xaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+        figure.suptitle(title)
+        figure.supxlabel("Rounds relative to deviation" if offset else "Round", y=0.06)
+        figure.supylabel(ylabel)
+        handles, labels = first_axis.get_legend_handles_labels()
+        figure.get_layout_engine().set(rect=(0, 0.11, 1, 0.89))
+        figure.legend(handles, labels, loc="lower center", ncols=4, fontsize=8, frameon=False)
+        charts[name] = figure
+    return charts
 
 
 def plot_courthoud_retraining(results, reset_round):
@@ -91,7 +242,54 @@ def plot_courthoud_retraining(results, reset_round):
     return fig
 
 
-def export_one_zone_intervention(out_dir, trace, benchmarks, intervention_turn, *, chart_rounds=None):
+def plot_alternating_courthoud(results, stability):
+    means = results.groupby(["firm", "last_round"])[["multiplier", "expected_profit"]].mean()
+    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(10, 8), layout="constrained")
+    for firm, color in enumerate(PLATFORM_COLORS[:2]):
+        label = f"Firm {firm + 1}"
+        for axis, metric in zip(axes, ("multiplier", "expected_profit")):
+            series = means.loc[firm, metric]
+            axis.plot(series.index, series, color=color, label=label)
+        firm_windows = results.loc[results.firm == firm]
+        exploration = pd.concat((
+            firm_windows.groupby("first_round").start_epsilon.mean(),
+            firm_windows.groupby("last_round").end_epsilon.mean(),
+        )).sort_index()
+        axes[2].plot(exploration.index, exploration, color=color, label=label)
+
+    changes = stability[["reset_round", "retraining_firm"]].drop_duplicates()
+    for change in changes.itertuples(index=False):
+        for axis in axes:
+            axis.axvline(change.reset_round, color=PLATFORM_COLORS[change.retraining_firm], linestyle=":", alpha=0.65)
+    for axis, label in zip(axes, ("Mean fare multiplier", "Mean profit per firm ($)", "Exploration probability")):
+        axis.set_ylabel(label)
+        axis.grid(alpha=0.2)
+    axes[0].legend(ncols=2)
+    axes[2].set(xlabel="Round", xlim=(0, results.last_round.max()), ylim=(0, 1.03))
+    axes[2].xaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+    axes[2].yaxis.set_major_formatter(PercentFormatter(xmax=1))
+    return fig
+
+
+def plot_muse_pricing(results, deviation_round):
+    fig, axes = plt.subplots(2, 1, sharex=True, figsize=(10, 6), layout="constrained")
+    deviation_observed = results["round"].min() <= deviation_round <= results["round"].max()
+    for axis, metric, label in zip(
+        axes, ("multiplier", "profit"), ("Fare multiplier", "Expected profit per round ($)"),
+    ):
+        for firm, rounds in results.groupby("firm", sort=False):
+            axis.plot(rounds["round"], rounds[metric], marker="o", markersize=3, label=firm)
+        if deviation_observed:
+            axis.axvline(deviation_round, color="0.45", linestyle=":", label=f"Forced move at round {deviation_round}")
+        axis.set_ylabel(label)
+        axis.grid(alpha=0.2)
+    axes[0].legend(ncols=3, fontsize=8)
+    axes[-1].set_xlabel("Round")
+    axes[-1].xaxis.set_major_locator(MaxNLocator(integer=True))
+    return fig
+
+
+def export_one_zone_intervention_data(out_dir, trace, benchmarks, intervention_turn):
     path = Path(out_dir)
     path.mkdir(parents=True, exist_ok=True)
     trace.to_csv(path / "turns.csv", index=False)
@@ -99,10 +297,16 @@ def export_one_zone_intervention(out_dir, trace, benchmarks, intervention_turn, 
         table.to_csv(path / f"payoffs_{firms}_firms.csv", index=False)
     summary = summarize_one_zone_intervention(trace, intervention_turn)
     summary.to_csv(path / "summary.csv", index=False)
+    return summary
 
-    chart_trace = trace if chart_rounds is None else trace[trace.turn < intervention_turn + chart_rounds]
-    figure = plot_one_zone_intervention(chart_trace, intervention_turn)
-    chart = path / "intervention.png"
+
+def export_one_zone_intervention(out_dir, trace, benchmarks, intervention_turn, *, chart_rounds=None):
+    summary = export_one_zone_intervention_data(out_dir, trace, benchmarks, intervention_turn)
+    if chart_rounds is None:
+        figure = plot_one_zone_intervention(trace, intervention_turn)
+    else:
+        figure = plot_calvano_deviation(trace, intervention_turn, chart_rounds)
+    chart = Path(out_dir) / "intervention.png"
     figure.savefig(chart, dpi=150)
     plt.close(figure)
     return summary, chart

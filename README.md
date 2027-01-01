@@ -8,7 +8,7 @@ The main results of this project can be found in the **notebooks** folder. To ru
 
 This project, originally an inquiry into algorithmic collusion within a simulated ride-hailing market, has now been split into 2 parts:
 
-(1) Simulation: A modelling walkthrough of some decisions made in creating a semi-realistic dynamic pricing ride-hailing market, including generating a demand model and an origin–destination model and defining a single turn within an RL loop. The simulation code is self-contained in the notebook. [NYC simulation notebook](notebooks/simulation.ipynb)
+(1) Simulation: A modelling walkthrough of some decisions made in creating a semi-realistic dynamic pricing ride-hailing market, including generating a demand model and an origin–destination model and defining a single turn within an RL loop. The simulation code is self-contained in the notebook. [NYC simulation notebook](simulation.ipynb)
 
 (2) Research: An inquiry into the nature of algorthmic collusion, especially in Q-learning agents, within a greatly simplified ride-hailing market settings. The notebook uses some assets in @src, but not all.
 
@@ -36,9 +36,8 @@ src/
   experiments.py                       Study profiles and freeze/unfreeze protocols
   reporting.py                         Summary tables, charts, and CSV exports
   cli.py                               The pricing command and parallel runs
-notebooks/
-  simulation.ipynb                     Standalone NYC simulation and market comparison
-  experiments.ipynb                    One-zone Q-learning and Muse Spark experiments
+simulation.ipynb                      Standalone NYC simulation and market comparison
+experiments.ipynb                     One-zone Q-learning and Muse Spark experiments
 archive/
   *.ipynb                              Earlier experiment configurations and results
 tests/
@@ -63,24 +62,24 @@ uv sync --locked
 
 ### NYC simulation
 
-With the raw parquet in `data/`, open the simulation notebook and run its cells in order. It contains the simulation code directly, so it can also run on its own with the notebook's listed Python dependencies and the parquet file. [NYC simulation notebook](notebooks/simulation.ipynb)
+With the raw parquet in `data/`, open the simulation notebook and run its cells in order. It contains the simulation code directly, so it can also run on its own with the notebook's listed Python dependencies and the parquet file. [NYC simulation notebook](simulation.ipynb)
 
 The default `PROFILE = "full"` compares monopoly with four competing platforms using the same total fleet of 5,000 taxis, 120-hour episodes, 100 training episodes, and 70 evaluation episodes. Set `PROFILE = "quick"` for a shorter run across the same zones. Set `REBUILD_INPUTS = True` to regenerate the demand and fare tables and retrain the destination model from the parquet. By default the notebook reuses prepared inputs when available for the selected demand settings.
 
 Run from the repository root to save the outputs into the notebook.
 
 ```bash
-uv run --locked jupyter nbconvert --to notebook --execute --inplace --ExecutePreprocessor.timeout=-1 notebooks/simulation.ipynb
+uv run --locked jupyter nbconvert --to notebook --execute --inplace --ExecutePreprocessor.timeout=-1 simulation.ipynb
 ```
 
 Generated charts and CSVs go under `experiments/notebook/nyc_simulation/`. Prepared inputs are cached under `experiments/notebook/prepared/` when built by the notebook. To include a per-zone decision log, set `TRACE_ZONES` to pickup-zone IDs such as `(161, 237)`.
 
 ### One-zone experiments
 
-The experiments notebook uses the installed `dynamic_pricing` package. It runs without the NYC trip data. The Muse Spark section reuses a saved run when available and uses `API_KEY` in the local `.env` or `MODEL_API_KEY` in the environment for a fresh run. [One-zone experiments notebook](notebooks/experiments.ipynb)
+The experiments notebook uses the installed `dynamic_pricing` package. It runs without the NYC trip data. The Muse Spark section reuses a saved run when available and uses `API_KEY` in the local `.env` or `MODEL_API_KEY` in the environment for a fresh run. [One-zone experiments notebook](experiments.ipynb)
 
 ```bash
-uv run --locked jupyter nbconvert --to notebook --execute --inplace --ExecutePreprocessor.timeout=-1 notebooks/experiments.ipynb
+uv run --locked jupyter nbconvert --to notebook --execute --inplace --ExecutePreprocessor.timeout=-1 experiments.ipynb
 ```
 
 ## One-zone pricing results
